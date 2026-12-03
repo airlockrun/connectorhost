@@ -21,6 +21,8 @@ const (
 	childStopTimeout  = 10 * time.Second
 )
 
+var ErrIncompatibleChild = errors.New("connectorhost: installed connector protocol is incompatible; rebuild the connector for child V2")
+
 type EventSink interface {
 	ConnectorEvent(context.Context, string, string, protocol.JobEvent) error
 	ConnectorCompletion(context.Context, string, string, protocol.JobCompletion) error
@@ -64,7 +66,7 @@ func NewSupervisor(store *Store, sink EventSink) *Supervisor {
 func (s *Supervisor) StartAll(ctx context.Context) error {
 	var result error
 	for _, record := range s.store.Connectors() {
-		if err := s.Start(ctx, record.InstallationID); err != nil {
+		if err := s.Start(ctx, record.InstallationID); err != nil && !errors.Is(err, ErrIncompatibleChild) {
 			result = errors.Join(result, err)
 		}
 	}
@@ -72,10 +74,14 @@ func (s *Supervisor) StartAll(ctx context.Context) error {
 }
 
 func (s *Supervisor) StartFailure(ctx context.Context) error {
+	compatible := make(map[string]bool)
+	for _, record := range s.store.Connectors() {
+		compatible[record.InstallationID] = runnableConnector(record)
+	}
 	s.mu.RLock()
 	ids := make([]string, 0, len(s.failures))
 	for id := range s.failures {
-		if s.children[id] == nil {
+		if s.children[id] == nil && compatible[id] {
 			ids = append(ids, id)
 		}
 	}
@@ -143,6 +149,9 @@ func (s *Supervisor) Activate(ctx context.Context, record ConnectorRecord, persi
 }
 
 func (s *Supervisor) launch(ctx context.Context, record ConnectorRecord) (*childProcess, error) {
+	if !runnableConnector(record) {
+		return nil, ErrIncompatibleChild
+	}
 	executable := s.store.Executable(record)
 	if err := verifyArtifactFile(executable, record.ActiveDigest); err != nil {
 		return nil, fmt.Errorf("connectorhost: verify installed connector %q: %w", record.InstallationID, err)
@@ -471,6 +480,9 @@ func (s *Supervisor) Close(ctx context.Context) error {
 }
 
 func (s *Supervisor) Dispatch(id string, job protocol.JobRequest) error {
+	if job.RequestContractVersion != protocol.RequestContractVersion {
+		return errors.New("connectorhost: incompatible connector request lifetime contract; reconcile the task before submitting new work")
+	}
 	s.dispatch.Lock()
 	defer s.dispatch.Unlock()
 	if s.ActiveCount() >= protocol.MaxActiveAttempts {
@@ -544,6 +556,10 @@ func (s *Supervisor) Statuses() []protocol.HostedConnectorStatus {
 			sort.Slice(status.ActiveAttempts, func(i, j int) bool { return status.ActiveAttempts[i].JobID < status.ActiveAttempts[j].JobID })
 		} else {
 			status.Error = s.failures[record.InstallationID]
+			if !runnableConnector(record) {
+				status.Readiness = protocol.ReadinessIncompatible
+				status.Error = ErrIncompatibleChild.Error()
+			}
 		}
 		if len(status.Error) > protocol.MaxHostedStatusErrorBytes {
 			status.Error = status.Error[:protocol.MaxHostedStatusErrorBytes]
@@ -551,6 +567,10 @@ func (s *Supervisor) Statuses() []protocol.HostedConnectorStatus {
 		result = append(result, status)
 	}
 	return result
+}
+
+func runnableConnector(record ConnectorRecord) bool {
+	return record.Manifest.ProtocolMajor == protocol.Major && validateManifestTarget(record.Manifest) == nil
 }
 
 func (c *childProcess) job(token string) (protocol.JobRequest, bool) {

@@ -162,7 +162,7 @@ func helperManifest() protocol.Manifest {
 	if runtime.GOARCH == "arm" {
 		target = runtime.GOOS + "-armv7"
 	}
-	manifest := protocol.Manifest{ProtocolMajor: protocol.Major, ProtocolMinor: protocol.Minor, Features: []string{"hosted-child-v1"}, Targets: []string{target}, ArtifactDigest: hex.EncodeToString(digest[:]), Interface: protocol.Interface{Kind: "helper", ContractID: "io.airlockrun.connectorhost_helper", Name: "Helper", Description: "Connector host test helper.", ArtifactVersion: "1"}, Settings: []protocol.SettingDescriptor{{Name: "broker-url", JSONName: "broker.url", Kind: "url"}}}
+	manifest := protocol.Manifest{ProtocolMajor: protocol.Major, ProtocolMinor: protocol.Minor, Features: []string{protocol.FeatureHostedChildV2}, Targets: []string{target}, ArtifactDigest: hex.EncodeToString(digest[:]), Interface: protocol.Interface{Kind: "helper", ContractID: "io.airlockrun.connectorhost_helper", Name: "Helper", Description: "Connector host test helper.", ArtifactVersion: "1"}, Settings: []protocol.SettingDescriptor{{Name: "broker-url", JSONName: "broker.url", Kind: "url"}}}
 	manifest.InterfaceHash, _ = protocol.InterfaceDigest(manifest.Interface)
 	return manifest
 }
@@ -178,7 +178,7 @@ func runHelperChild() {
 	if decoder.Decode(&envelope) != nil || envelope.Initialize == nil {
 		return
 	}
-	if envelope.Initialize.ProtocolVersion != 1 {
+	if envelope.Initialize.ProtocolVersion != protocol.ChildProtocolVersion {
 		return
 	}
 	writeTestOrigins(os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_INITIALIZE_PATH"), envelope.Initialize.StorageOrigins)
@@ -194,9 +194,9 @@ func runHelperChild() {
 			_ = command.Process.Release()
 		}
 	}
-	ready := protocol.ChildReady{ProtocolVersion: 1, Manifest: helperManifest(), Readiness: protocol.ReadinessReady}
-	if os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD_VERSION") == "2" {
-		ready.ProtocolVersion = 2
+	ready := protocol.ChildReady{ProtocolVersion: protocol.ChildProtocolVersion, Manifest: helperManifest(), Readiness: protocol.ReadinessReady}
+	if version := os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD_VERSION"); version != "" {
+		ready.ProtocolVersion, _ = strconv.Atoi(version)
 	}
 	if os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_READINESS") == "fail" {
 		ready.Readiness = protocol.ReadinessUnhealthy
@@ -300,7 +300,7 @@ func TestArtifactStagingAndChildSupervision(t *testing.T) {
 	if err := supervisor.Start(ctx, record.InstallationID); err != nil {
 		t.Fatal(err)
 	}
-	job := protocol.JobRequest{JobID: "job-1", AttemptToken: "attempt-1", Kind: protocol.JobKindCommand, Input: json.RawMessage(`{}`), Deadline: time.Now().Add(time.Minute)}
+	job := protocol.JobRequest{RequestContractVersion: protocol.RequestContractVersion, JobID: "job-1", AttemptToken: "attempt-1", Kind: protocol.JobKindCommand, Input: json.RawMessage(`{}`), Deadline: time.Now().Add(time.Minute)}
 	if err := supervisor.Dispatch(record.InstallationID, job); err != nil {
 		t.Fatal(err)
 	}
