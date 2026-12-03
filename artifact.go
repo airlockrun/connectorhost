@@ -272,16 +272,15 @@ func validateExpectedDigest(digest string, optional bool) error {
 }
 
 func validateManifestTarget(manifest protocol.Manifest) error {
-	const hostedChildV1 = "hosted-child-v1"
 	supportsHostedChild := false
 	for _, feature := range manifest.Features {
-		if feature == hostedChildV1 {
+		if feature == protocol.FeatureHostedChildV2 {
 			supportsHostedChild = true
 			break
 		}
 	}
 	if !supportsHostedChild {
-		return fmt.Errorf("connectorhost: candidate does not support %s", hostedChildV1)
+		return fmt.Errorf("connectorhost: candidate does not support %s", protocol.FeatureHostedChildV2)
 	}
 	hostTarget := runtime.GOOS + "-" + platformArchitecture()
 	for _, target := range manifest.Targets {

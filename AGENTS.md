@@ -3,7 +3,7 @@
 - `airlock-host` alone sends host credentials. Enrollment uses HTTPS; runtime control uses one outbound authenticated WSS session with the explicit `airlock.host.v2` protocol.
 - Heartbeat/lease renewal and inventory run independently of capacity-driven work delivery. Connector stdout writes a bounded durable output queue, never the network. Preserve exact outcome replay and fail loudly on local persistence failures.
 - Connector artifacts are trusted native code running as the host OS user. The child-process protocol is not an OS security boundary, and connectors can inspect same-user host state.
-- Connector binaries are Go child processes using the SDK V1 framed protocol.
+- Connector binaries are Go child processes using the SDK V2 framed protocol.
 - A state root is single-process and independent from every other state root.
 - Each nonempty contract ID occupies one installation per state root, independent of artifact version or readiness. Admission precedes activation; removal releases the slot only after the child stops. Duplicate persisted contracts prevent startup with an actionable error.
 - An installation ID awaiting removal acknowledgement cannot be reused. Admission and persistence preserve its removal tombstone; replacement installs use a new ID.

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/airlockrun/agentsdk/connector/protocol"
+	"github.com/google/uuid"
 )
 
 func TestSupervisorChildProtocolIsIndependentOfManagement(t *testing.T) {
@@ -20,8 +21,8 @@ func TestSupervisorChildProtocolIsIndependentOfManagement(t *testing.T) {
 		childVersion string
 		valid        bool
 	}{
-		{name: "child-v1", childVersion: "1", valid: true},
-		{name: "management-v2-not-child", childVersion: "2"},
+		{name: "child-v2", childVersion: "2", valid: true},
+		{name: "unsupported-child", childVersion: "1"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store, err := OpenStore(t.TempDir())
@@ -43,6 +44,108 @@ func TestSupervisorChildProtocolIsIndependentOfManagement(t *testing.T) {
 			}
 			if !test.valid && !strings.Contains(err.Error(), "invalid readiness handshake") {
 				t.Fatalf("wrong failure for child handshake %s: %v", test.childVersion, err)
+			}
+		})
+	}
+}
+
+func TestDispatchRejectsIncompatibleRequestContract(t *testing.T) {
+	for _, version := range []int{0, 1, protocol.RequestContractVersion + 1} {
+		t.Run(strconv.Itoa(version), func(t *testing.T) {
+			supervisor := NewSupervisor(nil, nil)
+			defer supervisor.Close(context.Background())
+			err := supervisor.Dispatch("installation", protocol.JobRequest{RequestContractVersion: version})
+			if err == nil || !strings.Contains(err.Error(), "incompatible connector request lifetime contract") {
+				t.Fatalf("Dispatch() = %v", err)
+			}
+			if supervisor.ActiveCount() != 0 {
+				t.Fatal("incompatible delivery consumed capacity")
+			}
+		})
+	}
+}
+
+func TestPreservedV1StateDoesNotPreventHostStartup(t *testing.T) {
+	for _, activeV1 := range []bool{true, false} {
+		name := "v2 active with v1 rollback"
+		if activeV1 {
+			name = "v1 active"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			store, err := OpenStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record := stageSupervisorTestConnector(t, store, uuid.NewString(), json.RawMessage(`{}`))
+			v1 := record.Manifest
+			v1.ProtocolMajor = 1
+			v1.Features = []string{"hosted-child-v1"}
+			if activeV1 {
+				record.Manifest = v1
+			} else {
+				v1.ArtifactDigest = strings.Repeat("a", 64)
+				record.PreviousDigest = v1.ArtifactDigest
+				record.PreviousFilename = record.Filename
+				record.PreviousManifest = &v1
+				record.PreviousSettings = json.RawMessage(`{}`)
+			}
+			if err := store.PutLocalConnector(record); err != nil {
+				t.Fatal(err)
+			}
+			journalDir := filepath.Join(store.ChildStateDirectory(record.InstallationID), "jobs")
+			if err := os.MkdirAll(journalDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			journal := filepath.Join(journalDir, "indeterminate.json")
+			body := []byte(`{"version":1,"status":"indeterminate"}`)
+			if err := os.WriteFile(journal, body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			store, err = OpenStore(root)
+			if err != nil {
+				t.Fatal("preserved state prevented local management", err)
+			}
+			defer store.Close()
+			retained, ok := store.Connector(record.InstallationID)
+			if !ok {
+				t.Fatal("installation was discarded")
+			}
+			if activeV1 && retained.Manifest.ProtocolMajor != 1 || !activeV1 && (retained.PreviousManifest == nil || retained.PreviousManifest.ProtocolMajor != 1) {
+				t.Fatal("V1 metadata was relabeled or lost")
+			}
+			mutations := store.PendingInventoryMutations()
+			if len(mutations) != 1 {
+				t.Fatalf("pending inventory lost: %+v", mutations)
+			}
+			if err := protocol.ValidateHostConnectorInventoryMutationRequest(mutations[0]); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
+			supervisor := NewSupervisor(store, nil)
+			defer supervisor.Close(context.Background())
+			if err := supervisor.StartAll(t.Context()); err != nil {
+				t.Fatal("incompatible installation prevented host startup", err)
+			}
+			statuses := supervisor.Statuses()
+			if len(statuses) != 1 {
+				t.Fatalf("statuses = %+v", statuses)
+			}
+			if activeV1 {
+				if statuses[0].Readiness != protocol.ReadinessIncompatible || statuses[0].Manifest.ProtocolMajor != 1 {
+					t.Fatalf("V1 installation was executable or relabeled: %+v", statuses[0])
+				}
+				if err := supervisor.Start(t.Context(), record.InstallationID); !errors.Is(err, ErrIncompatibleChild) {
+					t.Fatalf("V1 startup = %v", err)
+				}
+			} else if statuses[0].Readiness != protocol.ReadinessReady {
+				t.Fatalf("V1 rollback blocked V2 activation: %+v", statuses[0])
+			}
+			if saved, err := os.ReadFile(journal); err != nil || string(saved) != string(body) {
+				t.Fatalf("V1 reconciliation journal changed: %s, %v", saved, err)
 			}
 		})
 	}
@@ -226,7 +329,7 @@ func TestParentExitCleansDescendantBeforeDrainingBufferedCompletion(t *testing.T
 	supervisor.mu.RLock()
 	child := supervisor.children[record.InstallationID]
 	supervisor.mu.RUnlock()
-	if err := supervisor.Dispatch(record.InstallationID, protocol.JobRequest{JobID: "job", AttemptToken: "attempt", Input: json.RawMessage(`{}`), Deadline: time.Now().Add(time.Minute)}); err != nil {
+	if err := supervisor.Dispatch(record.InstallationID, protocol.JobRequest{RequestContractVersion: protocol.RequestContractVersion, JobID: "job", AttemptToken: "attempt", Input: json.RawMessage(`{}`), Deadline: time.Now().Add(time.Minute)}); err != nil {
 		t.Fatal(err)
 	}
 	select {

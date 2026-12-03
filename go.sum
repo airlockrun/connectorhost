@@ -1,5 +1,5 @@
-github.com/airlockrun/agentsdk v0.9.0 h1:LOp/DdALQVp95m/NtXmK9IV3y6sf2CHxuXsoxLUVbio=
-github.com/airlockrun/agentsdk v0.9.0/go.mod h1:asZHI5Hy0U+0BN8RH3VAeyd9h1oCuuJmeJfikcAvpH4=
+github.com/airlockrun/agentsdk v0.13.0 h1:z2UCSXXY2xcYuyfOY3pesr78ownAVsOAL7UKgqw2hbQ=
+github.com/airlockrun/agentsdk v0.13.0/go.mod h1:n93FLcRwHIYOvQ/JvqSO2iIl3dP9dovVqwCS4J+7mII=
 github.com/coder/websocket v1.8.14 h1:9L0p0iKiNOibykf283eHkKUHHrpG7f65OE3BhhO7v9g=
 github.com/coder/websocket v1.8.14/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=

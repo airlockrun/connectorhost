@@ -94,8 +94,8 @@ func TestManifestInspectionAcceptsSettingJSONName(t *testing.T) {
 
 func TestManifestTargetRequiresSupportedHostedChildProtocol(t *testing.T) {
 	manifest := helperManifest()
-	manifest.Features = []string{"hosted-child-v2"}
-	if err := validateManifestTarget(manifest); err == nil || !strings.Contains(err.Error(), "hosted-child-v1") {
+	manifest.Features = []string{"hosted-child-v1"}
+	if err := validateManifestTarget(manifest); err == nil || !strings.Contains(err.Error(), protocol.FeatureHostedChildV2) {
 		t.Fatalf("validateManifestTarget() error = %v", err)
 	}
 }
