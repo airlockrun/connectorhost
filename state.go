@@ -421,6 +421,14 @@ func (s *Store) load() error {
 	if len(s.state.Executions) > 2*protocol.MaxHostedConnectors {
 		return errors.New("connectorhost: native execution evidence limit exceeded")
 	}
+	if len(s.state.Inspections) > protocol.MaxHostedConnectors {
+		return errors.New("connectorhost: inspection evidence limit exceeded")
+	}
+	for id, inspection := range s.state.Inspections {
+		if validateInstallationID(id) != nil || validateInventoryInstallationID(inspection.OperationID) != nil || protocol.ValidateArtifactDigest(inspection.Digest) != nil || inspection.StartedAt.IsZero() || len(inspection.Error) > protocol.MaxHostedStatusErrorBytes {
+			return errors.New("connectorhost: invalid native inspection evidence")
+		}
+	}
 	for key, execution := range s.state.Executions {
 		if key != executionKey(execution.InstallationID, execution.Purpose) {
 			return errors.New("connectorhost: native execution evidence key mismatch")
@@ -679,7 +687,7 @@ func (s *Store) RemoveConnector(id string) error {
 		return fmt.Errorf("connectorhost: connector %q is not installed", id)
 	}
 	candidate := s.state
-	paths, err := s.removeExecutionEvidence(&candidate, id)
+	paths, err := s.removeNativeEvidence(&candidate, id)
 	if err != nil {
 		return err
 	}
@@ -710,7 +718,7 @@ func (s *Store) RemoveRemoteConnector(id string) error {
 		return fmt.Errorf("connectorhost: connector %q is not installed", id)
 	}
 	candidate := s.state
-	paths, err := s.removeExecutionEvidence(&candidate, id)
+	paths, err := s.removeNativeEvidence(&candidate, id)
 	if err != nil {
 		return err
 	}
@@ -754,7 +762,7 @@ func (s *Store) RemoveLocalConnector(id string) error {
 		return err
 	}
 	candidate := s.state
-	paths, err := s.removeExecutionEvidence(&candidate, id)
+	paths, err := s.removeNativeEvidence(&candidate, id)
 	if err != nil {
 		return err
 	}
@@ -783,6 +791,55 @@ func (s *Store) CanEnqueueInventoryMutation(id string) bool {
 	defer s.mu.RUnlock()
 	_, pending := s.state.PendingInventoryMutations[id]
 	return pending || len(s.state.PendingInventoryMutations) < protocol.MaxHostedConnectors
+}
+
+// removeUninstalledEvidence removes only a known staged installation. It never
+// creates an installed manifest to represent an unsuccessful inspection.
+func (s *Store) removeUninstalledEvidence(id string, local bool) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.Connectors[id] != nil {
+		return false, errors.New("connectorhost: staged removal conflicts with an installed connector")
+	}
+	_, inspected := s.state.Inspections[id]
+	_, inspectedExecution := s.state.Executions[executionKey(id, "inspection")]
+	_, runtimeExecution := s.state.Executions[executionKey(id, "runtime")]
+	if !inspected && !inspectedExecution && !runtimeExecution {
+		return false, nil
+	}
+	candidate := s.state
+	paths, err := s.removeNativeEvidence(&candidate, id)
+	if err != nil {
+		return false, err
+	}
+	if local {
+		if pending, exists := candidate.PendingInventoryMutations[id]; !exists || pending.Kind != protocol.HostConnectorMutationRemove {
+			if !exists && len(candidate.PendingInventoryMutations) >= protocol.MaxHostedConnectors {
+				return false, errors.New("connectorhost: pending inventory mutation limit reached")
+			}
+			revision, err := nextMutationRevision(candidate.MutationRevision)
+			if err != nil {
+				return false, err
+			}
+			mutation := protocol.HostConnectorInventoryMutationRequest{InstallationID: id, Revision: revision, Kind: protocol.HostConnectorMutationRemove}
+			if err := protocol.ValidateHostConnectorInventoryMutationRequest(mutation); err != nil {
+				return false, err
+			}
+			candidate.MutationRevision = revision
+			candidate.PendingInventoryMutations = cloneInventoryMutations(candidate.PendingInventoryMutations)
+			candidate.PendingInventoryMutations[id] = mutation
+		}
+	}
+	if err := s.saveStateLocked(candidate); err != nil {
+		return false, err
+	}
+	s.state = candidate
+	for _, path := range paths {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return true, err
+		}
+	}
+	return true, nil
 }
 
 func (s *Store) PendingInventoryMutations() []protocol.HostConnectorInventoryMutationRequest {

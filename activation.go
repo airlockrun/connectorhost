@@ -35,6 +35,14 @@ type ArtifactInspection struct {
 	Error       string    `json:"error,omitempty"`
 }
 
+func cloneInspections(source map[string]ArtifactInspection) map[string]ArtifactInspection {
+	result := make(map[string]ArtifactInspection, len(source))
+	for key, value := range source {
+		result[key] = value
+	}
+	return result
+}
+
 func held(record ConnectorRecord) bool {
 	return record.Activation != nil && record.Activation.Observation.RecoveryRequired
 }

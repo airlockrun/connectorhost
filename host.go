@@ -888,9 +888,19 @@ func (h *Host) remove(ctx context.Context, id string, local bool) error {
 		}
 	}
 	if _, exists := h.store.Connector(id); !exists {
+		if err := h.supervisor.Stop(ctx, id); err != nil {
+			return err
+		}
+		removed, err := h.store.removeUninstalledEvidence(id, local)
+		if err != nil {
+			return err
+		}
+		if removed {
+			return os.RemoveAll(filepath.Join(h.store.root, "connectors", id))
+		}
 		if !local {
 			// A failed install can reserve a server slot without a local record.
-			return h.supervisor.Stop(ctx, id)
+			return nil
 		}
 		return fmt.Errorf("connectorhost: connector %q is not installed", id)
 	}
@@ -1021,6 +1031,10 @@ func (h *Host) cleanupStagingFailure(id string, active ConnectorRecord, exists b
 	if validateInstallationID(id) != nil {
 		return
 	}
+	if err := h.store.verifyInspectionCleanup(id); err != nil {
+		h.logger.Warn("retain staging while native inspection cleanup is uncertain", "installation_id", id, "error", err)
+		return
+	}
 	directory := filepath.Join(h.store.root, "connectors", id)
 	if !exists {
 		_ = os.RemoveAll(directory)
@@ -1040,6 +1054,10 @@ func (h *Host) CleanupStaging() {
 		return
 	}
 	for _, entry := range entries {
+		if err := h.store.verifyInspectionCleanup(entry.Name()); err != nil {
+			h.logger.Warn("retain staging while native inspection cleanup is uncertain", "installation_id", entry.Name(), "error", err)
+			continue
+		}
 		record, exists := h.store.Connector(entry.Name())
 		if !exists || !entry.IsDir() {
 			_ = os.RemoveAll(filepath.Join(directory, entry.Name()))

@@ -307,7 +307,7 @@ func verifyUncontainedCleanup(record ConnectorRecord, boot string) error {
 	return nil
 }
 
-func (s *Store) removeExecutionEvidence(state *persistedState, id string) ([]string, error) {
+func (s *Store) removeNativeEvidence(state *persistedState, id string) ([]string, error) {
 	boot, err := guardBootID()
 	if err != nil {
 		return nil, err
@@ -332,7 +332,33 @@ func (s *Store) removeExecutionEvidence(state *persistedState, id string) ([]str
 		paths = append(paths, s.executionPath(record.ID))
 		delete(state.Executions, key)
 	}
+	state.Inspections = cloneInspections(state.Inspections)
+	delete(state.Inspections, id)
 	return paths, nil
+}
+
+func (s *Store) verifyInspectionCleanup(id string) error {
+	boot, err := guardBootID()
+	if err != nil {
+		return err
+	}
+	s.mu.RLock()
+	if s.state.UncontainedBootID == boot {
+		s.mu.RUnlock()
+		return errors.Join(ErrProcessCleanupUncertain, errors.New("connectorhost: retain upgrade staging until the persisted reboot boundary"))
+	}
+	if current := s.state.Connectors[id]; current != nil {
+		if err := verifyUncontainedCleanup(*current, boot); err != nil {
+			s.mu.RUnlock()
+			return err
+		}
+	}
+	record, exists := s.state.Executions[executionKey(id, "inspection")]
+	s.mu.RUnlock()
+	if !exists {
+		return nil
+	}
+	return s.verifyExecutionStopped(record)
 }
 
 func (s *Store) hasExecutionEvidence(id string) bool {

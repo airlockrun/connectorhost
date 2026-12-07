@@ -109,6 +109,11 @@ Explicit rollback selects the retained previous slot through the same activation
 state machine; failure holds rather than restarting its source. Retained V1 bytes
 cannot execute under the V2 host.
 
+A failed manifest inspection can retain staged bytes and bounded digest/error
+evidence without an installed manifest. Explicit `connector remove ID` releases
+that known inspection evidence only after the recorded cleanup policy permits it.
+Automatic staging cleanup preserves bytes while inspection termination is uncertain.
+
 Linux native execution requires procfs. With usable pidfd/subreaper support, a same-binary
 execution guard uses a child subreaper and pidfds to reap the complete descendant
 tree, including escaped sessions, before recording a stopped witness. No cgroup
