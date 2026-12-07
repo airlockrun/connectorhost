@@ -1,0 +1,75 @@
+name: Published-pin recovery native validation
+
+on:
+  push:
+    branches: [validation/private-092-published-pins]
+
+permissions:
+  contents: read
+
+env:
+  GOWORK: 'off'
+  GOPROXY: https://proxy.golang.org
+
+jobs:
+  native:
+    if: ${{ github.actor != 'megamen32' && github.triggering_actor != 'megamen32' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-15, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: 91eb877b31e2e8077fff7ffca5f01f70301c5dd6
+          path: connectorhost
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: connectorhost/go.mod
+          cache: false
+      - name: Record exact standalone graph and native runtime
+        shell: bash
+        working-directory: connectorhost
+        run: |
+          set -euo pipefail
+          mkdir ../evidence
+          {
+            git rev-parse HEAD
+            go version
+            go env GOOS GOARCH GOWORK GOPROXY GOSUMDB
+            echo 'Standalone published SDK graph; no SDK source workspace'
+          } | tee ../evidence/source.txt
+          go mod download -json github.com/airlockrun/agentsdk@v0.14.0 | tee ../evidence/sdk-download.json
+          go list -m -json all > ../evidence/module-graph.json
+      - name: Complete native host and CLI suites
+        shell: bash
+        working-directory: connectorhost
+        run: |
+          set -euo pipefail
+          go test -json -count=1 -timeout=20m ./... | tee ../evidence/native-tests.json
+      - name: Native Windows service lifecycle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: connectorhost
+        env:
+          AIRLOCK_TEST_WINDOWS_SCM: '1'
+        run: |
+          go test -json -count=1 -timeout=5m -run '^TestWindowsSCMServiceLifecycle$' ./cmd/airlock-host | Tee-Object -FilePath ../evidence/windows-scm.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Repeated native Darwin cleanup and intentional recovery
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        working-directory: connectorhost
+        run: |
+          set -euo pipefail
+          go test -json -count=50 -timeout=10m -run '^(TestDigestPinnedStartRequiresIntentAndRetainsSettingsAcrossRestart|TestDarwinGuardSettlesExitedRootWithoutLiveGroupMembers|TestDarwinGuardCancellationCanOverlapRootExit|TestParentExitCleansDescendantBeforeDrainingBufferedCompletion)$' . | tee ../evidence/darwin-recovery-repeated.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: recovery-published-${{ matrix.runner }}-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
