@@ -1,0 +1,59 @@
+name: Darwin retained-group diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    if: ${{ github.actor != 'megamen32' && github.triggering_actor != 'megamen32' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: 4daa902b323167d16f81190babbb1e4efba28362
+          path: connectorhost
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: airlockrun/agentsdk
+          ref: 47d5aa2abdaf090dc0631672b619eb6d253fffba
+          path: agentsdk
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: connectorhost/go.mod
+          cache: false
+      - name: Record source-only diagnostic graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          {
+            git -C connectorhost rev-parse HEAD
+            git -C agentsdk rev-parse HEAD
+            go version
+            go env GOOS GOARCH
+            echo 'Focused diagnosis only; not full native or standalone acceptance'
+          } | tee evidence/source.txt
+          go work init ./connectorhost ./agentsdk
+      - name: Exercise retained group cleanup and explicit recovery
+        shell: bash
+        working-directory: connectorhost
+        run: |
+          set -euo pipefail
+          go test -json -count=20 -timeout=10m -run '^(TestDigestPinnedStartRequiresIntentAndRetainsSettingsAcrossRestart|TestDarwinGuardSettlesExitedRootWithoutLiveGroupMembers)$' . | tee ../evidence/darwin-diagnostics.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: darwin-diagnostics-${{ matrix.runner }}-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
