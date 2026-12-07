@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: 71cbad24bb3d4b60a3907535c377e8b9a8cf8760
+          ref: 2fb7180c31d515efe8b587e5c56e54e474264101
           path: connectorhost
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -60,6 +60,13 @@ jobs:
         run: |
           go test -json -count=1 -timeout=5m -run '^TestWindowsSCMServiceLifecycle$' ./cmd/airlock-host | Tee-Object -FilePath ../evidence/windows-scm.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Repeated native Darwin cleanup and intentional recovery
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        working-directory: connectorhost
+        run: |
+          set -euo pipefail
+          go test -json -count=20 -timeout=10m -run '^(TestDigestPinnedStartRequiresIntentAndRetainsSettingsAcrossRestart|TestDarwinGuardSettlesExitedRootWithoutLiveGroupMembers)$' . | tee ../evidence/darwin-recovery-repeated.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
