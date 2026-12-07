@@ -253,7 +253,7 @@ func (s *Store) verifyExecutionCleanup(expected ExecutionRecord, intentional boo
 	if intentional && actual.CleanupMethod == "best-effort" && actual.CleanupAttempted && actual.Error == "" {
 		return nil
 	}
-	return fmt.Errorf("%w: execution %s lacks verified process-tree cleanup; retain evidence; intentional best-effort recovery requires an exact completed attempt receipt", ErrProcessCleanupUncertain, expected.ID)
+	return fmt.Errorf("%w: execution %s lacks verified process-tree cleanup (attempted=%t, guard error=%q); retain evidence; intentional best-effort recovery requires an exact completed attempt receipt", ErrProcessCleanupUncertain, expected.ID, actual.CleanupAttempted, actual.Error)
 }
 
 func (execution *ownedExecution) waitCleanup(ctx context.Context, intentional bool) error {
