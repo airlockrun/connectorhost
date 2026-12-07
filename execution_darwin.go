@@ -113,18 +113,18 @@ func signalDarwinGuardGroup(pid int) error {
 		return errors.Join(err, inspectErr)
 	}
 	if int(root.Proc.P_pid) != pid || int(root.Eproc.Pgid) != pid || root.Proc.P_stat != zombie {
-		return err
+		return fmt.Errorf("%w: retained root pid=%d pgid=%d state=%d, expected zombie group %d", err, root.Proc.P_pid, root.Eproc.Pgid, root.Proc.P_stat, pid)
 	}
 	members, inspectErr := unix.SysctlKinfoProcSlice("kern.proc.pgrp", pid)
 	if inspectErr != nil {
 		return errors.Join(err, inspectErr)
 	}
 	if len(members) == 0 {
-		return err
+		return fmt.Errorf("%w: retained zombie group %d has no kernel-listed members", err, pid)
 	}
 	for _, member := range members {
 		if int(member.Eproc.Pgid) != pid || member.Proc.P_stat != zombie {
-			return err
+			return fmt.Errorf("%w: group %d contains pid=%d pgid=%d state=%d", err, pid, member.Proc.P_pid, member.Eproc.Pgid, member.Proc.P_stat)
 		}
 	}
 	return nil
