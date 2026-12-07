@@ -313,6 +313,17 @@ func runHelperChild() {
 			if os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_EXIT_AFTER_JOB") == "1" {
 				_ = encoder.Encode(protocol.ChildEnvelope{Type: protocol.ChildMessageEvent, Event: &protocol.JobEvent{AttemptToken: envelope.Job.AttemptToken, Sequence: 1, Phase: "finishing", Time: time.Now()}})
 			}
+			if path := os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_COMPLETION_CONTINUE_PATH"); path != "" {
+				for {
+					if _, err := os.Stat(path); err == nil {
+						break
+					} else if !os.IsNotExist(err) {
+						fmt.Fprintln(os.Stderr, err)
+						return
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
 			_ = encoder.Encode(protocol.ChildEnvelope{Type: protocol.ChildMessageCompletion, Completion: &completion})
 			if os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_EXIT_AFTER_JOB") == "1" {
 				return

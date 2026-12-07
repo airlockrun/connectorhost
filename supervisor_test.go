@@ -440,6 +440,8 @@ func TestParentExitCleansDescendantBeforeDrainingBufferedCompletion(t *testing.T
 	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
 	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_DESCENDANT_PATH", pidPath)
 	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_EXIT_AFTER_JOB", "1")
+	completionGate := filepath.Join(t.TempDir(), "complete")
+	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_COMPLETION_CONTINUE_PATH", completionGate)
 	sink := &drainingSink{event: make(chan struct{}), release: make(chan struct{}), completionSink: completionSink{done: make(chan protocol.JobCompletion, 2)}}
 	supervisor := NewSupervisor(store, sink)
 	defer func() {
@@ -470,6 +472,9 @@ func TestParentExitCleansDescendantBeforeDrainingBufferedCompletion(t *testing.T
 	case <-sink.event:
 	case <-time.After(5 * time.Second):
 		t.Fatal("child did not emit progress")
+	}
+	if err := os.WriteFile(completionGate, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	select {
 	case <-child.processDone:

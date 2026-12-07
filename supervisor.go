@@ -283,13 +283,23 @@ func (s *Supervisor) launch(ctx context.Context, record ConnectorRecord, intenti
 		defer execution.close()
 		err := command.Wait()
 		cleanupErr := s.store.verifyExecutionStopped(execution.record)
+		if cleanupErr != nil {
+			// An exact completed best-effort attempt still lacks stopped-tree
+			// proof. Drain buffered frames without letting escaped pipe writers
+			// block settlement beyond the existing stop budget.
+			if execution.record.CleanupMethod == "best-effort" && s.store.verifyExecutionCleanup(execution.record, true) == nil {
+				if deadlineErr := stdout.SetReadDeadline(time.Now().Add(childStopTimeout)); deadlineErr != nil {
+					cleanupErr = errors.Join(cleanupErr, deadlineErr)
+					_ = stdout.Close()
+				}
+			} else {
+				_ = stdout.Close()
+			}
+			err = errors.Join(err, cleanupErr)
+		}
 		child.mu.Lock()
 		child.cleanupError = cleanupErr
 		child.mu.Unlock()
-		if cleanupErr != nil {
-			_ = stdout.Close()
-			err = errors.Join(err, cleanupErr)
-		}
 		_ = log.Close()
 		child.finish(err)
 		child.processDone <- err
