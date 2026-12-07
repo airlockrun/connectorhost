@@ -65,6 +65,7 @@ func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}, cleanupMe
 		return 1, fmt.Errorf("register root exit observation: %w", err)
 	}
 	exited := errors.Is(err, unix.ESRCH)
+	rootExited := exited
 	for !exited {
 		select {
 		case <-parentGone:
@@ -83,9 +84,15 @@ func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}, cleanupMe
 		if err != nil {
 			return 1, fmt.Errorf("observe root exit: %w", err)
 		}
-		exited = count > 0
+		if count > 0 {
+			if events[0].Flags&unix.EV_ERROR != 0 {
+				return 1, fmt.Errorf("root exit observation event: %w", unix.Errno(events[0].Data))
+			}
+			rootExited = events[0].Fflags&unix.NOTE_EXIT != 0
+			exited = rootExited
+		}
 	}
-	if err := signalDarwinGuardGroup(command.Process.Pid); err != nil {
+	if err := signalDarwinGuardGroup(command.Process.Pid, rootExited); err != nil {
 		return 1, fmt.Errorf("signal retained root process group: %w", err)
 	}
 	err = command.Wait()
@@ -95,7 +102,7 @@ func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}, cleanupMe
 	return command.ProcessState.ExitCode(), nil
 }
 
-func signalDarwinGuardGroup(pid int) error {
+func signalDarwinGuardGroup(pid int, rootExited bool) error {
 	err := unix.Kill(-pid, unix.SIGKILL)
 	if err == nil || errors.Is(err, unix.ESRCH) {
 		return nil
@@ -108,12 +115,23 @@ func signalDarwinGuardGroup(pid int) error {
 	// the unreaped root pins the group and the kernel lists no live members.
 	// Escaped descendants remain outside this labelled best-effort attempt.
 	const zombie = 5 // SZOMB in sys/proc.h.
-	root, inspectErr := unix.SysctlKinfoProc("kern.proc.pid", pid)
-	if inspectErr != nil {
-		return errors.Join(err, inspectErr)
-	}
-	if int(root.Proc.P_pid) != pid || int(root.Eproc.Pgid) != pid || root.Proc.P_stat != zombie {
-		return fmt.Errorf("%w: retained root pid=%d pgid=%d state=%d, expected zombie group %d", err, root.Proc.P_pid, root.Eproc.Pgid, root.Proc.P_stat, pid)
+	for {
+		root, inspectErr := unix.SysctlKinfoProc("kern.proc.pid", pid)
+		if inspectErr != nil {
+			return errors.Join(err, inspectErr)
+		}
+		if int(root.Proc.P_pid) != pid || int(root.Eproc.Pgid) != pid {
+			return fmt.Errorf("%w: retained root pid=%d pgid=%d, expected group %d", err, root.Proc.P_pid, root.Eproc.Pgid, pid)
+		}
+		if root.Proc.P_stat == zombie {
+			break
+		}
+		if !rootExited {
+			return fmt.Errorf("%w: retained root %d state=%d without observed exit", err, pid, root.Proc.P_stat)
+		}
+		// NOTE_EXIT precedes the final SZOMB transition. Observe that transition
+		// without reaping the root or accepting a live process as cleaned up.
+		time.Sleep(10 * time.Millisecond)
 	}
 	members, inspectErr := unix.SysctlKinfoProcSlice("kern.proc.pgrp", pid)
 	if inspectErr != nil {
