@@ -7,7 +7,7 @@ import (
 	"syscall"
 )
 
-func configureShellCommand(command *exec.Cmd) {
+func configureShellCommand(command *exec.Cmd) (func() error, func(), error) {
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	command.Cancel = func() error {
 		if command.Process == nil {
@@ -15,9 +15,8 @@ func configureShellCommand(command *exec.Cmd) {
 		}
 		return syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
 	}
+	return func() error { return nil }, func() {}, nil
 }
-
-func shellCommandStarted(*exec.Cmd) (func(), error) { return func() {}, nil }
 
 func terminateInterruptedShell(processID int) error {
 	if processID <= 0 {

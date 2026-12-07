@@ -55,14 +55,14 @@ func guardIdentity(pid int) (string, error) {
 func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}, cleanupMethod string) (int, error) {
 	queue, err := unix.Kqueue()
 	if err != nil {
-		return 1, err
+		return 1, fmt.Errorf("create exit observation queue: %w", err)
 	}
 	defer unix.Close(queue)
 	unix.CloseOnExec(queue)
 	change := unix.Kevent_t{Ident: uint64(command.Process.Pid), Filter: unix.EVFILT_PROC, Flags: unix.EV_ADD | unix.EV_ENABLE | unix.EV_ONESHOT, Fflags: unix.NOTE_EXIT}
 	_, err = unix.Kevent(queue, []unix.Kevent_t{change}, nil, nil)
 	if err != nil && !errors.Is(err, unix.ESRCH) {
-		return 1, err
+		return 1, fmt.Errorf("register root exit observation: %w", err)
 	}
 	exited := errors.Is(err, unix.ESRCH)
 	for !exited {
@@ -81,12 +81,12 @@ func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}, cleanupMe
 			continue
 		}
 		if err != nil {
-			return 1, err
+			return 1, fmt.Errorf("observe root exit: %w", err)
 		}
 		exited = count > 0
 	}
 	if err := unix.Kill(-command.Process.Pid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
-		return 1, err
+		return 1, fmt.Errorf("signal retained root process group: %w", err)
 	}
 	err = command.Wait()
 	if command.ProcessState == nil {

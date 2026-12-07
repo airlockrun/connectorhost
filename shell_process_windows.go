@@ -13,20 +13,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func configureShellCommand(command *exec.Cmd) {
-	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
-	command.Cancel = func() error {
-		if command.Process == nil {
-			return os.ErrProcessDone
-		}
-		return command.Process.Kill()
-	}
-}
-
-func shellCommandStarted(command *exec.Cmd) (func(), error) {
+func configureShellCommand(command *exec.Cmd) (func() error, func(), error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cleanup := func() { _ = windows.CloseHandle(job) }
 	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
@@ -36,19 +26,31 @@ func shellCommandStarted(command *exec.Cmd) (func(), error) {
 	defer pin.Unpin()
 	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
 		cleanup()
-		return nil, err
+		return nil, nil, err
 	}
-	process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(command.Process.Pid))
-	if err != nil {
-		cleanup()
-		return nil, err
+	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
+	command.Cancel = func() error {
+		// Terminate descendants before Wait drains their inherited output pipes.
+		// The helper's stdin gate prevents native effects before job assignment.
+		jobErr := windows.TerminateJobObject(job, 1)
+		if command.Process == nil {
+			return errors.Join(jobErr, os.ErrProcessDone)
+		}
+		processErr := command.Process.Kill()
+		if errors.Is(processErr, os.ErrProcessDone) {
+			processErr = nil
+		}
+		return errors.Join(jobErr, processErr)
 	}
-	defer windows.CloseHandle(process)
-	if err := windows.AssignProcessToJobObject(job, process); err != nil {
-		cleanup()
-		return nil, err
+	started := func() error {
+		process, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(command.Process.Pid))
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(process)
+		return windows.AssignProcessToJobObject(job, process)
 	}
-	return cleanup, nil
+	return started, cleanup, nil
 }
 
 func terminateInterruptedShell(processID int) error {

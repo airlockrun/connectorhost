@@ -37,7 +37,11 @@ func ExecuteShell(ctx context.Context, input protocol.ShellInput, started func(i
 		return protocol.ShellOutput{}, err
 	}
 	command := exec.CommandContext(ctx, executable, append([]string{"__airlock_shell", input.Command}, input.Arguments...)...)
-	configureShellCommand(command)
+	startedProcess, cleanup, err := configureShellCommand(command)
+	if err != nil {
+		return protocol.ShellOutput{}, err
+	}
+	defer cleanup()
 	command.WaitDelay = 2 * time.Second
 	command.Dir = input.WorkingDirectory
 	environment := make(map[string]string)
@@ -61,8 +65,7 @@ func ExecuteShell(ctx context.Context, input protocol.ShellInput, started func(i
 	command.Stdout, command.Stderr = stdout, stderr
 	err = command.Start()
 	if err == nil {
-		var cleanup func()
-		cleanup, err = shellCommandStarted(command)
+		err = startedProcess()
 		if err == nil {
 			err = started(command.Process.Pid)
 		}
@@ -75,7 +78,6 @@ func ExecuteShell(ctx context.Context, input protocol.ShellInput, started func(i
 		if err == nil {
 			err = command.Wait()
 			_ = commandInput.Close()
-			cleanup()
 		} else {
 			_ = command.Cancel()
 			_ = commandInput.Close()
