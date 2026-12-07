@@ -352,7 +352,7 @@ func TestArtifactStagingAndChildSupervision(t *testing.T) {
 	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := supervisor.Start(ctx, record.InstallationID); err != nil {
+	if err := supervisor.Activate(ctx, store.newActivation(record, "install", nil)); err != nil {
 		t.Fatal(err)
 	}
 	job := protocol.JobRequest{RequestContractVersion: protocol.RequestContractVersion, JobID: "job-1", AttemptToken: "attempt-1", Kind: protocol.JobKindCommand, Input: json.RawMessage(`{}`), Deadline: time.Now().Add(time.Minute)}

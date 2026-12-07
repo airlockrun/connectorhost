@@ -184,13 +184,11 @@ func TestManifestTargetRequiresSupportedHostedChildProtocol(t *testing.T) {
 	}
 }
 
-func TestManifestInspectionTimeoutTerminatesProcessTree(t *testing.T) {
+func TestManifestInspectionTimeoutHonorsDeadline(t *testing.T) {
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	pidPath := filepath.Join(t.TempDir(), "manifest-descendant.pid")
-	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_MANIFEST_DESCENDANT_PATH", pidPath)
 	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_MANIFEST_HANG", "1")
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	started := time.Now()
@@ -202,7 +200,43 @@ func TestManifestInspectionTimeoutTerminatesProcessTree(t *testing.T) {
 	if elapsed := time.Since(started); elapsed > 2*time.Second {
 		t.Fatalf("manifest timeout returned after %s", elapsed)
 	}
-	waitForStoppedTestProcess(t, waitForTestPID(t, pidPath))
+}
+
+func TestManifestInspectionCancellationTerminatesStartedDescendant(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidPath := filepath.Join(t.TempDir(), "manifest-descendant.pid")
+	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_MANIFEST_DESCENDANT_PATH", pidPath)
+	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_MANIFEST_HANG", "1")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := inspectManifest(ctx, executable, store, inventoryID)
+		done <- err
+	}()
+	pid := waitForTestPID(t, pidPath)
+	started := time.Now()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("manifest cancellation = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("manifest cancellation did not settle")
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("manifest cancellation returned after %s", elapsed)
+	}
+	waitForStoppedTestProcess(t, pid)
 }
 
 func TestManifestInspectionBoundsOutput(t *testing.T) {

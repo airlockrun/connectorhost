@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,10 +46,17 @@ func TestLocalInstallBypassesRemoteAccessAndUpdatePreservesSettings(t *testing.T
 	if err := host.Rollback(ctx, response.InstallationID); err != nil {
 		t.Fatal(err)
 	}
-	if err := host.Remove(ctx, response.InstallationID); err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := store.Connector(response.InstallationID); exists {
+	removeErr := host.Remove(ctx, response.InstallationID)
+	if guardCleanupMethod() == "best-effort" {
+		if !errors.Is(removeErr, ErrProcessCleanupUncertain) {
+			t.Fatalf("removal accepted unverified inspection evidence: %v", removeErr)
+		}
+		if _, exists := store.Connector(response.InstallationID); !exists {
+			t.Fatal("uncertain removal discarded the installation")
+		}
+	} else if removeErr != nil {
+		t.Fatal(removeErr)
+	} else if _, exists := store.Connector(response.InstallationID); exists {
 		t.Fatal("removed connector remains in state")
 	}
 	stopCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)

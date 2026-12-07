@@ -360,6 +360,7 @@ func TestWindowsSCMServiceLifecycle(t *testing.T) {
 import (
 	"fmt"
 	"os"
+	"runtime"
 
 	"github.com/airlockrun/agentsdk/connector"
 )
@@ -371,7 +372,7 @@ func main() {
 		Name: "SCM test connector",
 		Description: "Exercises service-account artifact streaming.",
 		ArtifactVersion: "1",
-		Targets: []string{connector.PlatformWindowsAMD64},
+		Targets: []string{"windows-" + runtime.GOARCH},
 	})
 	if err := runtime.Run(); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)

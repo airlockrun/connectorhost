@@ -312,6 +312,55 @@ func TestInventoryAcknowledgementRestartsWithPersistedStorageOrigins(t *testing.
 			})
 			client := connectTestClient(t, server)
 			err = host.flushInventoryMutations(ctx, client)
+			if guardCleanupMethod() == "best-effort" {
+				if !errors.Is(err, ErrRecoveryRequired) {
+					t.Fatalf("inventory acknowledgement automatically restarted best-effort execution: %v", err)
+				}
+				persisted, exists := store.Connector(inventoryID)
+				if !exists || !held(persisted) || !persisted.Activation.Observation.BestEffortCleanup || !slices.Equal(persisted.StorageOrigins, origins) {
+					t.Fatalf("acknowledgement lost origins or best-effort hold: %+v", persisted)
+				}
+				if pid := waitForTestPID(t, pidPath); pid != initialPID {
+					t.Fatalf("best-effort acknowledgement launched PID %d, original %d", pid, initialPID)
+				}
+				waitForStoppedTestProcess(t, initialPID)
+				if err := host.flushInventoryMutations(ctx, client); err != nil {
+					t.Fatalf("acknowledge cleanup hold: %v", err)
+				}
+				if statuses := host.syncRequest().Connectors; len(statuses) != 1 || statuses[0].Readiness != protocol.ReadinessUnhealthy {
+					t.Fatalf("acknowledged hold status = %+v", statuses)
+				}
+				err = host.LocalStart(ctx, LocalStartRequest{InstallationID: inventoryID, ExpectedSHA256: persisted.ActiveDigest})
+				if test.rejected {
+					if err == nil {
+						t.Fatal("intentional restart ignored rejected storage origins")
+					}
+					failed, _ := store.Connector(inventoryID)
+					if !held(failed) {
+						t.Fatal("rejected intentional restart lost its recovery hold")
+					}
+				} else {
+					if err != nil {
+						t.Fatalf("intentional restart: %v", err)
+					}
+					waitForDifferentTestPID(t, pidPath, initialPID)
+					waitForTestOrigins(t, appliedPath, origins)
+					if statuses := host.supervisor.Statuses(); len(statuses) != 1 || statuses[0].Readiness != protocol.ReadinessReady {
+						t.Fatalf("intentional restart status = %+v", statuses)
+					}
+				}
+				if _, err := os.Stat(settingsPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("live settings path was used: %v", err)
+				}
+				if !host.managementMu.TryLock() {
+					t.Fatal("inventory restart left host management serialization locked")
+				}
+				host.managementMu.Unlock()
+				if err := host.Close(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
 			if test.rejected && err == nil {
 				t.Fatal("rejected connector restart did not report an error")
 			}
@@ -555,6 +604,21 @@ func TestRemoteTransitionsReplayCompletionBeforeInventory(t *testing.T) {
 			if err := host.flushInventoryMutations(t.Context(), host.client); err != nil {
 				t.Fatal(err)
 			}
+			wantMutations := 2
+			if guardCleanupMethod() == "best-effort" {
+				holds := store.PendingInventoryMutations()
+				selected, _ := store.Connector(inventoryID)
+				if !held(selected) || len(holds) != 1 || holds[0].Revision <= pending[0].Revision || holds[0].Activation == nil || !holds[0].Activation.BestEffortCleanup || len(host.syncRequest().Connectors) != 0 {
+					t.Fatalf("restart lost best-effort hold observation: %+v, %+v", selected, holds)
+				}
+				if err := host.flushInventoryMutations(t.Context(), host.client); err != nil {
+					t.Fatalf("acknowledge best-effort hold: %v", err)
+				}
+				if statuses := host.syncRequest().Connectors; len(statuses) != 1 || statuses[0].Readiness != protocol.ReadinessUnhealthy {
+					t.Fatalf("acknowledged best-effort hold = %+v", statuses)
+				}
+				wantMutations = 3
+			}
 			if len(store.PendingInventoryMutations()) != 0 || len(host.syncRequest().Connectors) != 1 {
 				t.Fatal("acknowledged artifact did not become reportable")
 			}
@@ -568,7 +632,7 @@ func TestRemoteTransitionsReplayCompletionBeforeInventory(t *testing.T) {
 			if string(first) != string(second) {
 				t.Fatal("completion replay changed its durable revision")
 			}
-			if len(mutations) != 2 || !inventoryMutationsEqual(mutations[0], mutations[1]) {
+			if len(mutations) != wantMutations || !inventoryMutationsEqual(mutations[0], mutations[1]) {
 				t.Fatalf("inventory replay changed: %+v", mutations)
 			}
 		})
