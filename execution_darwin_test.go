@@ -2,12 +2,31 @@ package connectorhost
 
 import (
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
+
+func TestDarwinGuardSettlesExitedRootWithoutLiveGroupMembers(t *testing.T) {
+	for _, code := range []int{0, 7} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			command := exec.Command("/bin/sh", "-c", "exit "+strconv.Itoa(code))
+			command.Stdout, command.Stderr = io.Discard, io.Discard
+			configureGuardChild(command, "best-effort")
+			if err := command.Start(); err != nil {
+				t.Fatal(err)
+			}
+			actual, err := superviseGuardTree(command, make(chan struct{}), "best-effort")
+			if err != nil || actual != code {
+				t.Fatalf("exit = %d, %v; want %d", actual, err, code)
+			}
+		})
+	}
+}
 
 func TestDarwinExecutionGuardReportsBestEffortInsteadOfStoppedProof(t *testing.T) {
 	store, err := OpenStore(t.TempDir())
@@ -76,6 +95,16 @@ func TestDarwinStageRetainsExactInspectedExecutableOnSuccess(t *testing.T) {
 	}
 	inspection := store.state.Inspections[inventoryID]
 	execution := store.state.Executions[executionKey(inventoryID, "inspection")]
+	witness, err := readExecutionRecord(store.executionPath(execution.ID))
+	if err != nil || witness.Stopped || !witness.CleanupAttempted || witness.Error != "" || witness.CleanupMethod != "best-effort" {
+		t.Fatalf("successful inspection requires a completed best-effort attempt, not stopped proof: %+v, %v", witness, err)
+	}
+	if err := store.verifyExecutionCleanup(execution, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.verifyExecutionStopped(execution); !errors.Is(err, ErrProcessCleanupUncertain) {
+		t.Fatalf("successful inspection fabricated verified cleanup: %v", err)
+	}
 	for _, path := range []string{execution.Executable, store.Executable(record)} {
 		if err := verifyArtifactFile(path, record.ActiveDigest); err != nil {
 			t.Fatalf("actual inspected or selected bytes lost: %v", err)

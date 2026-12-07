@@ -85,7 +85,7 @@ func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}, cleanupMe
 		}
 		exited = count > 0
 	}
-	if err := unix.Kill(-command.Process.Pid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
+	if err := signalDarwinGuardGroup(command.Process.Pid); err != nil {
 		return 1, fmt.Errorf("signal retained root process group: %w", err)
 	}
 	err = command.Wait()
@@ -93,4 +93,39 @@ func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}, cleanupMe
 		return 1, err
 	}
 	return command.ProcessState.ExitCode(), nil
+}
+
+func signalDarwinGuardGroup(pid int) error {
+	err := unix.Kill(-pid, unix.SIGKILL)
+	if err == nil || errors.Is(err, unix.ESRCH) {
+		return nil
+	}
+	if !errors.Is(err, unix.EPERM) {
+		return err
+	}
+	// Darwin's group signal excludes zombies and returns EPERM when the
+	// retained root is the group's only member. Accept that result only when
+	// the unreaped root pins the group and the kernel lists no live members.
+	// Escaped descendants remain outside this labelled best-effort attempt.
+	const zombie = 5 // SZOMB in sys/proc.h.
+	root, inspectErr := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if inspectErr != nil {
+		return errors.Join(err, inspectErr)
+	}
+	if int(root.Proc.P_pid) != pid || int(root.Eproc.Pgid) != pid || root.Proc.P_stat != zombie {
+		return err
+	}
+	members, inspectErr := unix.SysctlKinfoProcSlice("kern.proc.pgrp", pid)
+	if inspectErr != nil {
+		return errors.Join(err, inspectErr)
+	}
+	if len(members) == 0 {
+		return err
+	}
+	for _, member := range members {
+		if int(member.Eproc.Pgid) != pid || member.Proc.P_stat != zombie {
+			return err
+		}
+	}
+	return nil
 }
