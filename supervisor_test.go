@@ -176,6 +176,16 @@ func TestPreservedV1StateDoesNotPreventHostStartup(t *testing.T) {
 				t.Fatal(err)
 			}
 			record := stageSupervisorTestConnector(t, store, uuid.NewString(), json.RawMessage(`{}`))
+			t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
+			installed := NewSupervisor(store, nil)
+			if err := installed.Activate(t.Context(), store.newActivation(record, "install", nil)); err != nil {
+				t.Fatal(err)
+			}
+			if err := installed.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			record, _ = store.Connector(record.InstallationID)
+			record.Activation = nil
 			v1 := record.Manifest
 			v1.ProtocolMajor = 1
 			v1.Features = []string{"hosted-child-v1"}
@@ -233,11 +243,24 @@ func TestPreservedV1StateDoesNotPreventHostStartup(t *testing.T) {
 				t.Fatalf("statuses = %+v", statuses)
 			}
 			if activeV1 {
-				if statuses[0].Readiness != protocol.ReadinessIncompatible || statuses[0].Manifest.ProtocolMajor != 1 {
+				wantReadiness := protocol.ReadinessIncompatible
+				wantStartErr := ErrIncompatibleChild
+				if guardCleanupMethod() == "best-effort" {
+					wantReadiness, wantStartErr = protocol.ReadinessUnhealthy, ErrRecoveryRequired
+					selected, _ := store.Connector(record.InstallationID)
+					if !held(selected) || !selected.Activation.Observation.BestEffortCleanup {
+						t.Fatal("V1 startup lost its unverified native inspection hold")
+					}
+				}
+				if statuses[0].Readiness != wantReadiness || statuses[0].Manifest.ProtocolMajor != 1 {
 					t.Fatalf("V1 installation was executable or relabeled: %+v", statuses[0])
 				}
-				if err := supervisor.Start(t.Context(), record.InstallationID); !errors.Is(err, ErrIncompatibleChild) {
+				if err := supervisor.Start(t.Context(), record.InstallationID); !errors.Is(err, wantStartErr) {
 					t.Fatalf("V1 startup = %v", err)
+				}
+				selected, _ := store.Connector(record.InstallationID)
+				if err := supervisor.Activate(t.Context(), store.newActivation(selected, "start", nil)); !errors.Is(err, ErrIncompatibleChild) {
+					t.Fatalf("intentional V1 activation = %v", err)
 				}
 			} else if guardCleanupMethod() == "best-effort" {
 				selected, _ := store.Connector(record.InstallationID)

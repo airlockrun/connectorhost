@@ -108,9 +108,6 @@ func (s *Supervisor) Start(ctx context.Context, id string) error {
 	if held(record) {
 		return ErrRecoveryRequired
 	}
-	if !runnableConnector(record) {
-		return ErrIncompatibleChild
-	}
 	if err := s.stop(ctx, id, false); err != nil {
 		if errors.Is(err, ErrProcessCleanupUncertain) {
 			if holdErr := s.store.holdUnverifiedSupervision(id, err); holdErr != nil {

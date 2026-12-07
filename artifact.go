@@ -204,9 +204,10 @@ func (i *ArtifactInstaller) stage(ctx context.Context, installationID, filename,
 	if !reused {
 		destination = filepath.Join(directory, filename)
 		// An uncertain inspection keeps its exact executable path as evidence.
-		// Copy into the selected artifact slot without unlinking those bytes.
+		// Windows image readers can also deny DELETE sharing after process exit.
+		// Copy into the selected artifact slot without renaming inspected bytes.
 		var err error
-		if i.store.verifyInspectionCleanup(installationID, false) != nil {
+		if runtime.GOOS == "windows" || i.store.verifyInspectionCleanup(installationID, false) != nil {
 			err = copyInspectionArtifact(temporaryName, destination)
 		} else {
 			err = replaceFile(temporaryName, destination)

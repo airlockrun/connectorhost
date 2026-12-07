@@ -82,6 +82,17 @@ func TestMain(main *testing.M) {
 		if path := os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_MANIFEST_STARTED_PATH"); path != "" {
 			_ = os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0o600)
 		}
+		if path := os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_MANIFEST_CONTINUE_PATH"); path != "" {
+			for {
+				if _, err := os.Stat(path); err == nil {
+					break
+				} else if !os.IsNotExist(err) {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(1)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
 		if path := os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_MANIFEST_DESCENDANT_PATH"); path != "" {
 			command := exec.Command(os.Args[0])
 			command.Env = append(os.Environ(), "AIRLOCK_CONNECTOR_HOST_TEST_DESCENDANT=1")
