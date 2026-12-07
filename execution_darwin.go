@@ -75,24 +75,13 @@ func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}, cleanupMe
 		if exited {
 			break
 		}
-		var events [1]unix.Kevent_t
-		timeout := unix.NsecToTimespec((10 * time.Millisecond).Nanoseconds())
-		count, err := unix.Kevent(queue, nil, events[:], &timeout)
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
+		rootExited, err = observeDarwinRootExit(queue, command.Process.Pid, 10*time.Millisecond)
 		if err != nil {
 			return 1, fmt.Errorf("observe root exit: %w", err)
 		}
-		if count > 0 {
-			if events[0].Flags&unix.EV_ERROR != 0 {
-				return 1, fmt.Errorf("root exit observation event: %w", unix.Errno(events[0].Data))
-			}
-			rootExited = events[0].Fflags&unix.NOTE_EXIT != 0
-			exited = rootExited
-		}
+		exited = rootExited
 	}
-	if err := signalDarwinGuardGroup(command.Process.Pid, rootExited); err != nil {
+	if err := signalDarwinGuardGroup(queue, command.Process.Pid, rootExited); err != nil {
 		return 1, fmt.Errorf("signal retained root process group: %w", err)
 	}
 	err = command.Wait()
@@ -102,7 +91,28 @@ func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}, cleanupMe
 	return command.ProcessState.ExitCode(), nil
 }
 
-func signalDarwinGuardGroup(pid int, rootExited bool) error {
+func observeDarwinRootExit(queue, pid int, wait time.Duration) (bool, error) {
+	for {
+		var events [1]unix.Kevent_t
+		timeout := unix.NsecToTimespec(wait.Nanoseconds())
+		count, err := unix.Kevent(queue, nil, events[:], &timeout)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil || count == 0 {
+			return false, err
+		}
+		if events[0].Flags&unix.EV_ERROR != 0 {
+			return false, fmt.Errorf("root exit observation event: %w", unix.Errno(events[0].Data))
+		}
+		if events[0].Ident != uint64(pid) || events[0].Filter != unix.EVFILT_PROC {
+			return false, errors.New("connectorhost: unexpected root exit observation")
+		}
+		return events[0].Fflags&unix.NOTE_EXIT != 0, nil
+	}
+}
+
+func signalDarwinGuardGroup(queue, pid int, rootExited bool) error {
 	err := unix.Kill(-pid, unix.SIGKILL)
 	if err == nil || errors.Is(err, unix.ESRCH) {
 		return nil
@@ -127,7 +137,16 @@ func signalDarwinGuardGroup(pid int, rootExited bool) error {
 			break
 		}
 		if !rootExited {
-			return fmt.Errorf("%w: retained root %d state=%d without observed exit", err, pid, root.Proc.P_stat)
+			// Parent cancellation can win the supervision select while NOTE_EXIT
+			// is queued. Observe it without blocking before classifying EPERM.
+			var observeErr error
+			rootExited, observeErr = observeDarwinRootExit(queue, pid, 0)
+			if observeErr != nil {
+				return errors.Join(err, observeErr)
+			}
+			if !rootExited {
+				return fmt.Errorf("%w: retained root %d state=%d without observed exit", err, pid, root.Proc.P_stat)
+			}
 		}
 		// NOTE_EXIT precedes the final SZOMB transition. Observe that transition
 		// without reaping the root or accepting a live process as cleaned up.

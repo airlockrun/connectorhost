@@ -28,6 +28,31 @@ func TestDarwinGuardSettlesExitedRootWithoutLiveGroupMembers(t *testing.T) {
 	}
 }
 
+func TestDarwinGuardCancellationCanOverlapRootExit(t *testing.T) {
+	for index := range 20 {
+		t.Run(strconv.Itoa(index), func(t *testing.T) {
+			command := exec.Command("/bin/sh", "-c", "exit 0")
+			command.Stdout, command.Stderr = io.Discard, io.Discard
+			configureGuardChild(command, "best-effort")
+			if err := command.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if command.ProcessState == nil {
+					_ = command.Process.Kill()
+					_ = command.Wait()
+				}
+			}()
+			parentGone := make(chan struct{})
+			close(parentGone)
+			code, err := superviseGuardTree(command, parentGone, "best-effort")
+			if err != nil || command.ProcessState == nil || code != 0 && code != -1 {
+				t.Fatalf("overlapping exit/cancellation = %d, %v", code, err)
+			}
+		})
+	}
+}
+
 func TestDarwinExecutionGuardReportsBestEffortInsteadOfStoppedProof(t *testing.T) {
 	store, err := OpenStore(t.TempDir())
 	if err != nil {
