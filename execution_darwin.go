@@ -65,7 +65,6 @@ func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}, cleanupMe
 		return 1, fmt.Errorf("register root exit observation: %w", err)
 	}
 	exited := errors.Is(err, unix.ESRCH)
-	rootExited := exited
 	for !exited {
 		select {
 		case <-parentGone:
@@ -75,13 +74,26 @@ func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}, cleanupMe
 		if exited {
 			break
 		}
-		rootExited, err = observeDarwinRootExit(queue, command.Process.Pid, 10*time.Millisecond)
+		var events [1]unix.Kevent_t
+		timeout := unix.NsecToTimespec((10 * time.Millisecond).Nanoseconds())
+		count, err := unix.Kevent(queue, nil, events[:], &timeout)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
 		if err != nil {
 			return 1, fmt.Errorf("observe root exit: %w", err)
 		}
-		exited = rootExited
+		if count > 0 {
+			if events[0].Flags&unix.EV_ERROR != 0 {
+				return 1, fmt.Errorf("root exit observation event: %w", unix.Errno(events[0].Data))
+			}
+			if events[0].Ident != uint64(command.Process.Pid) || events[0].Filter != unix.EVFILT_PROC {
+				return 1, errors.New("connectorhost: unexpected root exit observation")
+			}
+			exited = events[0].Fflags&unix.NOTE_EXIT != 0
+		}
 	}
-	if err := signalDarwinGuardGroup(queue, command.Process.Pid, rootExited); err != nil {
+	if err := signalDarwinGuardGroup(command.Process.Pid); err != nil {
 		return 1, fmt.Errorf("signal retained root process group: %w", err)
 	}
 	err = command.Wait()
@@ -91,28 +103,7 @@ func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}, cleanupMe
 	return command.ProcessState.ExitCode(), nil
 }
 
-func observeDarwinRootExit(queue, pid int, wait time.Duration) (bool, error) {
-	for {
-		var events [1]unix.Kevent_t
-		timeout := unix.NsecToTimespec(wait.Nanoseconds())
-		count, err := unix.Kevent(queue, nil, events[:], &timeout)
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
-		if err != nil || count == 0 {
-			return false, err
-		}
-		if events[0].Flags&unix.EV_ERROR != 0 {
-			return false, fmt.Errorf("root exit observation event: %w", unix.Errno(events[0].Data))
-		}
-		if events[0].Ident != uint64(pid) || events[0].Filter != unix.EVFILT_PROC {
-			return false, errors.New("connectorhost: unexpected root exit observation")
-		}
-		return events[0].Fflags&unix.NOTE_EXIT != 0, nil
-	}
-}
-
-func signalDarwinGuardGroup(queue, pid int, rootExited bool) error {
+func signalDarwinGuardGroup(pid int) error {
 	err := unix.Kill(-pid, unix.SIGKILL)
 	if err == nil || errors.Is(err, unix.ESRCH) {
 		return nil
@@ -125,6 +116,7 @@ func signalDarwinGuardGroup(queue, pid int, rootExited bool) error {
 	// the unreaped root pins the group and the kernel lists no live members.
 	// Escaped descendants remain outside this labelled best-effort attempt.
 	const zombie = 5 // SZOMB in sys/proc.h.
+	deadline := time.Now().Add(childStopTimeout)
 	for {
 		root, inspectErr := unix.SysctlKinfoProc("kern.proc.pid", pid)
 		if inspectErr != nil {
@@ -136,20 +128,13 @@ func signalDarwinGuardGroup(queue, pid int, rootExited bool) error {
 		if root.Proc.P_stat == zombie {
 			break
 		}
-		if !rootExited {
-			// Parent cancellation can win the supervision select while NOTE_EXIT
-			// is queued. Observe it without blocking before classifying EPERM.
-			var observeErr error
-			rootExited, observeErr = observeDarwinRootExit(queue, pid, 0)
-			if observeErr != nil {
-				return errors.Join(err, observeErr)
-			}
-			if !rootExited {
-				return fmt.Errorf("%w: retained root %d state=%d without observed exit", err, pid, root.Proc.P_stat)
-			}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("%w: retained root %d remains in state=%d after the cleanup budget", err, pid, root.Proc.P_stat)
 		}
-		// NOTE_EXIT precedes the final SZOMB transition. Observe that transition
-		// without reaping the root or accepting a live process as cleaned up.
+		// An exiting process can reject signals while still reporting SRUN,
+		// even before NOTE_EXIT is readable. Only its final kernel SZOMB state
+		// establishes root exit; notification ordering is not cleanup evidence.
+		// Keep the existing stop budget and never re-signal or reap this root.
 		time.Sleep(10 * time.Millisecond)
 	}
 	members, inspectErr := unix.SysctlKinfoProcSlice("kern.proc.pgrp", pid)
