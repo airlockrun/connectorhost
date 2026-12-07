@@ -5,6 +5,7 @@ package connectorhost
 import (
 	"errors"
 	"os/exec"
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -33,6 +34,9 @@ func startWindowsContainedCommand(command *exec.Cmd) (windows.Handle, error) {
 	}
 	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	var pin runtime.Pinner
+	pin.Pin(&info)
+	defer pin.Unpin()
 	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
 		return fail(err, false)
 	}

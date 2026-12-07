@@ -45,7 +45,10 @@ func guardCleanupMethod() string {
 	}
 	_ = unix.Close(fd)
 	var enabled int32
-	if err := unix.Prctl(unix.PR_GET_CHILD_SUBREAPER, uintptr(unsafe.Pointer(&enabled)), 0, 0, 0); unavailableCleanupFacility(err) {
+	// Keep the pointer conversion in the syscall call so the runtime preserves
+	// its storage across a syscall/stack transition.
+	_, _, errno := syscall.Syscall6(unix.SYS_PRCTL, unix.PR_GET_CHILD_SUBREAPER, uintptr(unsafe.Pointer(&enabled)), 0, 0, 0, 0)
+	if unavailableCleanupFacility(errno) {
 		return "best-effort"
 	}
 	return "verified"

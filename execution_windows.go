@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
@@ -119,11 +120,15 @@ func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}) (int, err
 	if err := windows.TerminateJobObject(job, 1); err != nil {
 		return 1, err
 	}
+	var info struct {
+		User, Kernel, PeriodUser, PeriodKernel int64
+		Faults, Total, Active, Terminated      uint32
+	}
+	// The Windows API takes an integer address, not a Go pointer parameter.
+	var pin runtime.Pinner
+	pin.Pin(&info)
+	defer pin.Unpin()
 	for {
-		var info struct {
-			User, Kernel, PeriodUser, PeriodKernel int64
-			Faults, Total, Active, Terminated      uint32
-		}
 		if err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil); err != nil {
 			return 1, err
 		}
