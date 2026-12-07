@@ -109,7 +109,7 @@ Explicit rollback selects the retained previous slot through the same activation
 state machine; failure holds rather than restarting its source. Retained V1 bytes
 cannot execute under the V2 host.
 
-Linux native execution requires procfs. With kernel pidfd support, a same-binary
+Linux native execution requires procfs. With usable pidfd/subreaper support, a same-binary
 execution guard uses a child subreaper and pidfds to reap the complete descendant
 tree, including escaped sessions, before recording a stopped witness. No cgroup
 delegation, extra service or new privilege is required. A missing witness or lost
@@ -124,13 +124,17 @@ recovery accepts an exact best-effort cleanup receipt; automatic replacement sta
 blocked without verified cleanup. Missing/foreign receipts remain uncertain.
 Darwin cross-builds do not establish native runtime verification.
 
-The Windows guard starts connector and manifest processes suspended, assigns them
+With Job Objects available, the Windows guard starts connector and manifest processes suspended, assigns them
 to a kill-on-close Job Object, and resumes the sole primary thread only after the
 assignment succeeds. Zero-active-process accounting precedes its stopped witness.
 Cross-compilation verifies the Windows build, but
 Job Object assignment and suspended-thread resumption can only be exercised by
 tests running on native Windows; builds without a native Windows test run retain
 that runtime-verification limitation.
+
+When Job Object creation is unavailable, the Windows best-effort fallback kills
+only the pinned direct process handle. Descendants may survive; intentional
+recovery accepts that reported uncertainty without claiming verified termination.
 
 The artifact input has no server signature field. Size and SHA-256 are the
 mandatory verification boundary until the control-plane contract supplies a

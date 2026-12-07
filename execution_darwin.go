@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,11 +21,15 @@ func configureGuardChild(command *exec.Cmd) {
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 func guardBootID() (string, error) {
-	boot, err := unix.SysctlTimeval("kern.boottime")
+	boot, err := unix.Sysctl("kern.bootsessionuuid")
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%d:%d", boot.Sec, boot.Usec), nil
+	boot = strings.ToLower(strings.TrimSpace(boot))
+	if boot == "" {
+		return "", errors.New("connectorhost: kernel boot-session identity unavailable")
+	}
+	return boot, nil
 }
 func guardIdentity(pid int) (string, error) {
 	info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
