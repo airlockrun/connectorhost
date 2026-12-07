@@ -290,11 +290,11 @@ Enroll a new persistent volume before starting the long-running container:
 docker volume create airlock-host-state
 docker run --rm -it \
   --mount source=airlock-host-state,target=/var/lib/airlock-host \
-  ghcr.io/airlockrun/connectorhost:v0.1.0-rc.7 \
+  ghcr.io/airlockrun/connectorhost:v0.3.0 \
   enroll --airlock https://airlock.example --mode none
 docker run -d --name airlock-host --restart unless-stopped \
   --mount source=airlock-host-state,target=/var/lib/airlock-host \
-  ghcr.io/airlockrun/connectorhost:v0.1.0-rc.7
+  ghcr.io/airlockrun/connectorhost:v0.3.0
 ```
 
 The image contains a POSIX shell for authorized `full`-mode shell work. Bind

@@ -1,3 +1,3 @@
 package connectorhost
 
-const Version = "0.1.1-alpha.1"
+const Version = "0.3.0"
