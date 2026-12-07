@@ -2,7 +2,7 @@ name: Reviewed recovery native validation
 
 on:
   push:
-    branches: [validation/private-092-native]
+    branches: [validation/native-recovery-fixes]
 
 permissions:
   contents: read
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: c2ef0a0659cd60fecdd250f5a4348047bc35bc92
+          ref: 5d510659eb642e787862e290bf998c7e6ed78a1b
           path: connectorhost
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
