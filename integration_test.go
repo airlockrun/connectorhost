@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,7 +38,42 @@ func TestMain(main *testing.M) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
+	if len(os.Args) == 7 && os.Args[1] == "__airlock_test_control" {
+		client, err := NewLocalControlClient(os.Args[2])
+		if err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			switch os.Args[4] {
+			case "status":
+				_, err = client.Statuses(ctx, os.Args[3])
+			case "update":
+				err = client.Update(ctx, LocalUpdateRequest{InstallationID: os.Args[3], SourcePath: os.Args[5], Settings: json.RawMessage(`{"slot":"updated"}`)})
+			case "rollback":
+				err = client.Rollback(ctx, os.Args[3])
+			default:
+				err = fmt.Errorf("unsupported test operation %q", os.Args[4])
+			}
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		gate := os.Args[6]
+		if err := os.WriteFile(gate+".started", []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		for {
+			if _, err := os.Stat(gate); err == nil {
+				os.Exit(0)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	if len(os.Args) == 2 && os.Args[1] == "manifest" {
+		if path := os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_MANIFEST_STARTED_PATH"); path != "" {
+			_ = os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0o600)
+		}
 		if path := os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_MANIFEST_DESCENDANT_PATH"); path != "" {
 			command := exec.Command(os.Args[0])
 			command.Env = append(os.Environ(), "AIRLOCK_CONNECTOR_HOST_TEST_DESCENDANT=1")

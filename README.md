@@ -75,6 +75,13 @@ login user. Shell execution uses an explicit executable and arguments, enforces
 the job deadline, terminates the process tree through a guarded process group or
 Windows Job Object, and bounds aggregate stdout and stderr.
 
+A running remote shell retains its exact job/attempt ownership without holding
+the connector lifecycle lock. It can invoke authenticated local status, update,
+rollback, or removal commands on the same state root. Those commands serialize
+with other local lifecycle work. Interrupted-journal recovery skips only the
+exact live shell attempt; cancellation still targets that shell's process tree.
+Another remote management attempt is rejected while that shell executes.
+
 ## Artifacts
 
 Remote artifact downloads require an exact HTTPS URL and reject redirects.

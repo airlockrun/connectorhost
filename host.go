@@ -34,6 +34,7 @@ type Host struct {
 	enrollmentMu       sync.Mutex
 	credentialsReady   chan struct{}
 	managementMu       sync.Mutex
+	runningShell       *protocol.ActiveAttempt // guarded by managementMu
 	activeManagementMu sync.RWMutex
 	activeManagement   map[string]protocol.ActiveAttempt
 	managementCancels  map[string]context.CancelFunc
@@ -520,6 +521,10 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 			_ = h.store.removeManagementOutcome(job.JobID)
 		}
 	}()
+	if h.runningShell != nil {
+		completion.Error = "connectorhost: another management shell attempt is executing"
+		return
+	}
 	_, exists := h.store.Connector(connectorID)
 	if !AllowsRemoteManagement(h.store.AccessMode(), kind, exists) {
 		completion.Error = "connectorhost: local access policy denied management work"
@@ -601,10 +606,20 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 		if decodeErr := strictJSON(job.Input, &input); decodeErr != nil {
 			err = decodeErr
 		} else {
-			output, err = ExecuteShell(ctx, input, func(processID int) error {
-				journal.ProcessID = processID
-				return h.store.saveManagementOutcome(journal)
-			})
+			// Shells can invoke authenticated local lifecycle operations. Keep their
+			// exact execution ownership while those operations take managementMu.
+			h.runningShell = &protocol.ActiveAttempt{JobID: job.JobID, AttemptToken: job.AttemptToken}
+			h.managementMu.Unlock()
+			func() {
+				defer h.managementMu.Lock()
+				output, err = ExecuteShell(ctx, input, func(processID int) error {
+					h.managementMu.Lock()
+					defer h.managementMu.Unlock()
+					journal.ProcessID = processID
+					return h.store.saveManagementOutcome(journal)
+				})
+			}()
+			h.runningShell = nil
 			journal.ProcessID = 0
 		}
 	case protocol.HostWorkConnectorInstall, protocol.HostWorkConnectorUpdate:
@@ -702,6 +717,10 @@ func (h *Host) recoverInterruptedManagement(ctx context.Context) error {
 	}
 	for _, outcome := range outcomes {
 		if outcome.Status != "running" {
+			continue
+		}
+		if outcome.Kind == protocol.HostWorkShell && h.runningShell != nil &&
+			h.runningShell.JobID == outcome.JobID && h.runningShell.AttemptToken == outcome.AttemptToken {
 			continue
 		}
 		outcome.Status, outcome.Error = "error", "connectorhost: management operation was interrupted"
