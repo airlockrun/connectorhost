@@ -673,7 +673,7 @@ func TestStorePersistsManagementOutcomesUntilAcknowledged(t *testing.T) {
 	if err != nil || !found || loaded.Status != "success" || decodeErr != nil || output.ExitCode != 0 {
 		t.Fatalf("loadManagementOutcome() = %+v, %t, %v", loaded, found, err)
 	}
-	if err := store.removeManagementOutcome(outcome.JobID); err != nil {
+	if err := store.removeManagementOutcome(outcome); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, err := store.loadManagementOutcome(outcome.JobID); err != nil || found {

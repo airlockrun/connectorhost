@@ -9,7 +9,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -166,6 +168,273 @@ func TestManagementCancellationFencesExactAttemptAndStopsShell(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("management cancellation did not terminate shell")
+	}
+}
+
+func TestManagementShellReplacementPreservesOwnerJournal(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := filepath.Join(t.TempDir(), "owner-shell")
+	input, err := json.Marshal(protocol.ShellInput{Command: executable, Environment: map[string]string{"AIRLOCK_CONNECTOR_HOST_TEST_SHELL_GATE": gate}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := protocol.HostManagementJob{JobID: "shared-shell-job", AttemptToken: "owner-attempt", Input: input, Deadline: time.Now().Add(30 * time.Second)}
+	replacement := owner
+	replacement.AttemptToken = "replacement-attempt"
+	rejections := make(chan protocol.HostManagementCompletion, 1)
+	var acknowledgeOwner atomic.Bool
+	var resultsMu sync.Mutex
+	var ownerResults []protocol.HostManagementCompletion
+	server := controlTestServer(t, func(message protocol.HostMessage) protocol.HostMessage {
+		if result := message.ManagementCompletion; result != nil {
+			if result.AttemptToken == replacement.AttemptToken {
+				rejections <- *result
+			} else if result.AttemptToken == owner.AttemptToken {
+				resultsMu.Lock()
+				ownerResults = append(ownerResults, *result)
+				resultsMu.Unlock()
+				if !acknowledgeOwner.Load() {
+					return protocol.HostMessage{Error: &protocol.HostMessageError{Code: 503, Message: "owner acknowledgment unavailable"}}
+				}
+			}
+		}
+		return protocol.HostMessage{Ack: &struct{}{}}
+	})
+	host := newTestHost(store, server.Client())
+	host.client = connectTestClient(t, server)
+	host.handleWork(t.Context(), protocol.HostWork{Kind: protocol.HostWorkShell, ManagementJob: &owner})
+	defer func() {
+		cancelManagementTestAttempt(host, owner)
+		waitForManagementAttemptGone(t, host, owner)
+	}()
+	pid := waitForTestPID(t, gate+".started")
+	before, err := os.ReadFile(store.managementOutcomePath(owner.JobID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveJournal, found, err := store.loadManagementOutcome(owner.JobID)
+	if err != nil || !found || liveJournal.ProcessID == 0 {
+		t.Fatalf("owner did not persist its shell-helper PID: %+v, %t, %v", liveJournal, found, err)
+	}
+	assertOwner := func() {
+		t.Helper()
+		body, err := os.ReadFile(store.managementOutcomePath(owner.JobID))
+		if err != nil || !bytes.Equal(body, before) {
+			t.Fatalf("replacement changed or deleted the live owner's journal: %s, %v", body, err)
+		}
+		journal, found, err := store.loadManagementOutcome(owner.JobID)
+		if err != nil || !found || journal.AttemptToken != owner.AttemptToken || journal.Status != "running" || journal.ProcessID != liveJournal.ProcessID {
+			t.Fatalf("owner interrupted-execution evidence lost: %+v, %t, %v", journal, found, err)
+		}
+		if attempts := host.managementAttempts(); len(attempts) != 1 || attempts[0].JobID != owner.JobID || attempts[0].AttemptToken != owner.AttemptToken {
+			t.Fatalf("replacement changed exact live ownership: %+v", attempts)
+		}
+	}
+	host.handleWork(t.Context(), protocol.HostWork{Kind: protocol.HostWorkShell, ManagementJob: &replacement})
+	select {
+	case rejected := <-rejections:
+		if rejected.JobID != owner.JobID || rejected.AttemptToken != replacement.AttemptToken || rejected.Status != "error" || !strings.Contains(rejected.Error, "another management shell attempt") {
+			t.Fatalf("replacement rejection = %+v", rejected)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("replacement was not rejected")
+	}
+	// Active ownership is released only after the acknowledged completion's
+	// deferred journal cleanup, so this is a cleanup barrier, not a timing guess.
+	waitForManagementAttemptGone(t, host, replacement)
+	assertOwner()
+	stale := managementOutcome{JobID: "interrupted-other-shell", AttemptToken: "stale-attempt", Kind: protocol.HostWorkShell, Status: "running"}
+	if err := store.saveManagementOutcome(stale); err != nil {
+		t.Fatal(err)
+	}
+	host.recoverManagementOutcomes(t.Context())
+	assertOwner()
+	recovered, found, err := store.loadManagementOutcome(stale.JobID)
+	if err != nil || !found || recovered.Status != "error" {
+		t.Fatalf("unrelated recovery was suppressed: %+v, %t, %v", recovered, found, err)
+	}
+	cancelManagementTestAttempt(host, replacement)
+	assertOwner()
+	cancelManagementTestAttempt(host, owner)
+	waitForManagementAttemptGone(t, host, owner)
+	waitForStoppedTestProcess(t, pid)
+	waitForStoppedTestProcess(t, liveJournal.ProcessID)
+	terminal, found, err := store.loadManagementOutcome(owner.JobID)
+	if err != nil || !found || terminal.AttemptToken != owner.AttemptToken || terminal.Status != "canceled" || terminal.ProcessID != 0 {
+		t.Fatalf("owner terminal settlement lost: %+v, %t, %v", terminal, found, err)
+	}
+	want := protocol.HostManagementCompletion{JobID: terminal.JobID, AttemptToken: terminal.AttemptToken, Status: terminal.Status, Output: terminal.Output, Error: terminal.Error, InventoryRevision: terminal.InventoryRevision}
+	resultsMu.Lock()
+	for _, result := range ownerResults {
+		if !reflect.DeepEqual(result, want) {
+			t.Errorf("owner terminal result changed: %+v, want %+v", result, want)
+		}
+	}
+	resultCount := len(ownerResults)
+	resultsMu.Unlock()
+	if resultCount == 0 {
+		t.Fatal("owner terminal result was not delivered")
+	}
+	// A fresh Host has no in-memory execution identity and must replay the
+	// durable terminal result without rerunning the shell or replacing its token.
+	restarted := newTestHost(store, server.Client())
+	restarted.client = connectTestClient(t, server)
+	restarted.recoverManagementOutcomes(t.Context())
+	acknowledgeOwner.Store(true)
+	restarted.flushManagementOutcomes(t.Context())
+	resultsMu.Lock()
+	if len(ownerResults) != resultCount+1 || !reflect.DeepEqual(ownerResults[len(ownerResults)-1], want) {
+		t.Errorf("restart did not replay the exact owner result: %+v", ownerResults)
+	}
+	resultsMu.Unlock()
+	if _, found, err := store.loadManagementOutcome(owner.JobID); err != nil || found {
+		t.Fatalf("acknowledged owner result was not removed: %t, %v", found, err)
+	}
+}
+
+func waitForManagementAttemptGone(t *testing.T, host *Host, job protocol.HostManagementJob) {
+	t.Helper()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		found := false
+		for _, attempt := range host.managementAttempts() {
+			found = found || attempt.JobID == job.JobID && attempt.AttemptToken == job.AttemptToken
+		}
+		if !found {
+			return
+		}
+		select {
+		case <-deadline.C:
+			t.Fatal("management attempt did not settle")
+		case <-tick.C:
+		}
+	}
+}
+
+func TestFlushManagementOutcomesPreservesChangedJournalDuringAcknowledgment(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*managementOutcome)
+	}{
+		{name: "new running attempt", change: func(outcome *managementOutcome) {
+			outcome.AttemptToken, outcome.Status, outcome.ProcessID = "replacement", "running", 42
+		}},
+		{name: "new terminal attempt", change: func(outcome *managementOutcome) { outcome.AttemptToken = "replacement" }},
+		{name: "same attempt changed result", change: func(outcome *managementOutcome) { outcome.Output = json.RawMessage(`{"exitCode":1}`) }},
+		{name: "same attempt running", change: func(outcome *managementOutcome) { outcome.Status, outcome.ProcessID = "running", 42 }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store, err := OpenStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			outcome := managementOutcome{JobID: "flush-job", AttemptToken: "flushed-attempt", Kind: protocol.HostWorkShell, Status: "success", Output: json.RawMessage(`{"exitCode":0}`)}
+			if err := store.saveManagementOutcome(outcome); err != nil {
+				t.Fatal(err)
+			}
+			var written []byte
+			var writeErr error
+			writeDone := make(chan struct{})
+			var delivered atomic.Int64
+			server := controlTestServer(t, func(message protocol.HostMessage) protocol.HostMessage {
+				if result := message.ManagementCompletion; result != nil {
+					delivered.Add(1)
+					if result.JobID != outcome.JobID || result.AttemptToken != outcome.AttemptToken || result.Status != outcome.Status || !settingsEqual(result.Output, outcome.Output) {
+						t.Errorf("unexpected flushed result: %+v", result)
+					}
+					next := outcome
+					test.change(&next)
+					writeErr = store.saveManagementOutcome(next)
+					if writeErr == nil {
+						written, writeErr = os.ReadFile(store.managementOutcomePath(next.JobID))
+					}
+					close(writeDone)
+				}
+				return protocol.HostMessage{Ack: &struct{}{}}
+			})
+			host := newTestHost(store, server.Client())
+			host.client = connectTestClient(t, server)
+			host.flushManagementOutcomes(t.Context())
+			select {
+			case <-writeDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("flush did not reach acknowledgment barrier")
+			}
+			if writeErr != nil || delivered.Load() != 1 {
+				t.Fatalf("flush acknowledgment barrier failed: delivered=%d, error=%v", delivered.Load(), writeErr)
+			}
+			body, err := os.ReadFile(store.managementOutcomePath(outcome.JobID))
+			if err != nil || !bytes.Equal(written, body) {
+				t.Fatalf("stale flush acknowledgment removed/changed the current journal: %s, %v", body, err)
+			}
+		})
+	}
+}
+
+func TestManagementStartedEventFailureRetainsTerminalOutcome(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var acknowledge atomic.Bool
+	var completions atomic.Int64
+	server := controlTestServer(t, func(message protocol.HostMessage) protocol.HostMessage {
+		if message.ManagementEvent != nil {
+			return protocol.HostMessage{Error: &protocol.HostMessageError{Code: 503, Message: "started event unavailable"}}
+		}
+		if message.ManagementCompletion != nil {
+			completions.Add(1)
+			if !acknowledge.Load() {
+				return protocol.HostMessage{Error: &protocol.HostMessageError{Code: 503, Message: "completion unavailable"}}
+			}
+		}
+		return protocol.HostMessage{Ack: &struct{}{}}
+	})
+	host := newTestHost(store, server.Client())
+	host.client = connectTestClient(t, server)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := filepath.Join(t.TempDir(), "must-not-execute")
+	input, err := json.Marshal(protocol.ShellInput{Command: executable, Environment: map[string]string{"AIRLOCK_CONNECTOR_HOST_TEST_SHELL_GATE": gate}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := protocol.HostManagementJob{JobID: "failed-started-event", AttemptToken: "attempt", Input: input, Deadline: time.Now().Add(30 * time.Second)}
+	host.handleManagement(t.Context(), protocol.HostWorkShell, "", job)
+	terminal, found, err := store.loadManagementOutcome(job.JobID)
+	if err != nil || !found || terminal.AttemptToken != job.AttemptToken || terminal.Status != "error" || terminal.ProcessID != 0 || !strings.Contains(terminal.Error, "started event unavailable") {
+		t.Fatalf("started-event failure lost its terminal journal: %+v, %t, %v", terminal, found, err)
+	}
+	if completions.Load() == 0 {
+		t.Fatal("terminal completion was not attempted")
+	}
+	if _, err := os.Stat(gate + ".started"); !os.IsNotExist(err) {
+		t.Fatalf("shell executed despite started-event failure: %v", err)
+	}
+	host.recoverManagementOutcomes(t.Context())
+	recovered, found, err := store.loadManagementOutcome(job.JobID)
+	if err != nil || !found || !reflect.DeepEqual(recovered, terminal) {
+		t.Fatalf("terminal journal changed during recovery: %+v, %t, %v", recovered, found, err)
+	}
+	acknowledge.Store(true)
+	host.flushManagementOutcomes(t.Context())
+	if _, found, err := store.loadManagementOutcome(job.JobID); err != nil || found {
+		t.Fatalf("acknowledged terminal error was not removed: %t, %v", found, err)
 	}
 }
 

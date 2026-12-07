@@ -508,6 +508,8 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 	defer h.managementMu.Unlock()
 	completion := protocol.HostManagementCompletion{JobID: job.JobID, AttemptToken: job.AttemptToken, Status: "error"}
 	sendCompletion := true
+	var journal managementOutcome
+	ownsTerminalJournal := false
 	defer func() {
 		if completion.Status == "success" {
 			h.logger.Info("management work completed", "kind", kind, "job_id", job.JobID, "connector_id", connectorID, "status", completion.Status)
@@ -517,8 +519,10 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 		if !sendCompletion {
 			return
 		}
-		if err := retryControl(context.WithoutCancel(parent), func(ctx context.Context) error { return h.controlClient().ManagementCompletion(ctx, completion) }); err == nil {
-			_ = h.store.removeManagementOutcome(job.JobID)
+		if err := retryControl(context.WithoutCancel(parent), func(ctx context.Context) error { return h.controlClient().ManagementCompletion(ctx, completion) }); err == nil && ownsTerminalJournal {
+			if err := h.store.removeManagementOutcome(journal); err != nil {
+				h.logger.Error("remove acknowledged management outcome", "job_id", job.JobID, "error", err)
+			}
 		}
 	}()
 	if h.runningShell != nil {
@@ -577,6 +581,7 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 		}
 		completion.InventoryRevision = journal.InventoryRevision
 		completion.Status, completion.Output, completion.Error = journal.Status, journal.Output, journal.Error
+		ownsTerminalJournal = true
 		return
 	}
 	journal = managementOutcome{JobID: job.JobID, AttemptToken: job.AttemptToken, Kind: kind, ConnectorID: connectorID, Status: "running"}
@@ -595,7 +600,12 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 		return h.controlClient().ManagementEvent(ctx, job.JobID, protocol.HostManagementEvent{AttemptToken: job.AttemptToken, Sequence: 1, Phase: "started", Time: time.Now().UTC()})
 	}); err != nil {
 		completion.Error = err.Error()
-		_ = h.store.removeManagementOutcome(job.JobID)
+		journal.Status, journal.Error = completion.Status, completion.Error
+		if err := h.store.saveManagementOutcome(journal); err != nil {
+			sendCompletion = false
+		} else {
+			ownsTerminalJournal = true
+		}
 		return
 	}
 	var output any
@@ -659,6 +669,8 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 		journal.Status, journal.Error = completion.Status, completion.Error
 		if saveErr := h.store.saveManagementOutcome(journal); saveErr != nil {
 			sendCompletion = false
+		} else {
+			ownsTerminalJournal = true
 		}
 		return
 	}
@@ -680,6 +692,8 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 	journal.Status, journal.Output, journal.Error = completion.Status, completion.Output, completion.Error
 	if err := h.store.saveManagementOutcome(journal); err != nil {
 		sendCompletion = false
+	} else {
+		ownsTerminalJournal = true
 	}
 }
 
@@ -697,7 +711,9 @@ func (h *Host) flushManagementOutcomes(ctx context.Context) {
 		err := h.controlClient().ManagementCompletion(requestCtx, completion)
 		cancel()
 		if err == nil {
-			_ = h.store.removeManagementOutcome(outcome.JobID)
+			if err := h.store.removeManagementOutcome(outcome); err != nil {
+				h.logger.Error("remove acknowledged management outcome", "job_id", outcome.JobID, "error", err)
+			}
 		}
 	}
 }
