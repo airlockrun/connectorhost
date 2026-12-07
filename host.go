@@ -1041,7 +1041,7 @@ func (h *Host) cleanupStagingFailure(id string, active ConnectorRecord, exists b
 	if validateInstallationID(id) != nil {
 		return
 	}
-	if err := h.store.verifyInspectionCleanup(id); err != nil {
+	if err := h.store.verifyInspectionCleanup(id, false); err != nil {
 		h.logger.Warn("retain staging while native inspection cleanup is uncertain", "installation_id", id, "error", err)
 		return
 	}
@@ -1064,7 +1064,7 @@ func (h *Host) CleanupStaging() {
 		return
 	}
 	for _, entry := range entries {
-		if err := h.store.verifyInspectionCleanup(entry.Name()); err != nil {
+		if err := h.store.verifyInspectionCleanup(entry.Name(), false); err != nil {
 			h.logger.Warn("retain staging while native inspection cleanup is uncertain", "installation_id", entry.Name(), "error", err)
 			continue
 		}

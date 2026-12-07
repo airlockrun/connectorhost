@@ -11,10 +11,12 @@ var errGuardUnavailable = errors.New("connectorhost: host-verified descendant cl
 
 func guardCleanupMethod() string { return "unavailable" }
 
-func guardSupported() error                                      { return errGuardUnavailable }
-func initializeGuard() error                                     { return errGuardUnavailable }
-func guardBootID() (string, error)                               { return "", errGuardUnavailable }
-func guardIdentity(int) (string, error)                          { return "", errGuardUnavailable }
-func configureGuardCommand(*exec.Cmd)                            {}
-func configureGuardChild(*exec.Cmd)                              {}
-func superviseGuardTree(*exec.Cmd, <-chan struct{}) (int, error) { return 1, errGuardUnavailable }
+func guardSupported() error                 { return errGuardUnavailable }
+func initializeGuard(string) error          { return errGuardUnavailable }
+func guardBootID() (string, error)          { return "", errGuardUnavailable }
+func guardIdentity(int) (string, error)     { return "", errGuardUnavailable }
+func configureGuardCommand(*exec.Cmd)       {}
+func configureGuardChild(*exec.Cmd, string) {}
+func superviseGuardTree(*exec.Cmd, <-chan struct{}, string) (int, error) {
+	return 1, errGuardUnavailable
+}

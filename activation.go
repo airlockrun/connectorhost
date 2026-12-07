@@ -130,8 +130,14 @@ func (s *Store) newActivation(record ConnectorRecord, kind string, attempt *prot
 		panic(err)
 	}
 	activation := &ActivationRecord{Observation: protocol.ActivationObservation{OperationID: operationID, Kind: kind, Phase: "activating", Stage: "stopping", SelectedDigest: copy.ActiveDigest, RecoveryRequired: true, OldProcess: "unknown", CandidateProcess: "stopped", StartedAt: time.Now().UTC()}, Attempt: attempt, Log: filepath.Join("logs", record.InstallationID+".log")}
+	activation.Observation.BestEffortCleanup = guardCleanupMethod() == "best-effort"
 	s.mu.RLock()
 	inspection, inspected := s.state.Inspections[record.InstallationID]
+	for _, execution := range s.state.Executions {
+		if execution.InstallationID == record.InstallationID && execution.Armed && execution.CleanupMethod == "best-effort" {
+			activation.Observation.BestEffortCleanup = true
+		}
+	}
 	s.mu.RUnlock()
 	if (kind == "install" || kind == "update") && inspected && inspection.Digest == record.ActiveDigest {
 		activation.Observation.OperationID, activation.Observation.StartedAt = inspection.OperationID, inspection.StartedAt
@@ -140,6 +146,9 @@ func (s *Store) newActivation(record ConnectorRecord, kind string, attempt *prot
 		copy.UncontainedBootID = before.UncontainedBootID
 		if before.Activation != nil {
 			activation.Observation.LastReadyDigest = before.Activation.Observation.LastReadyDigest
+			// A stronger new guard cannot prove that older escaped descendants
+			// are absent. Preserve the qualifier across explicit supersession.
+			activation.Observation.BestEffortCleanup = activation.Observation.BestEffortCleanup || before.Activation.Observation.BestEffortCleanup
 		}
 		before.Activation = nil
 		activation.Before = &before
@@ -147,7 +156,6 @@ func (s *Store) newActivation(record ConnectorRecord, kind string, attempt *prot
 		activation.Observation.OldProcess = "stopped"
 	}
 	copy.Activation = activation
-	copy.Activation.Observation.BestEffortCleanup = guardCleanupMethod() == "best-effort"
 	return copy
 }
 
@@ -264,11 +272,13 @@ func (s *Store) holdUnverifiedSupervision(id string, cause error) error {
 	before := cloneRecord(record)
 	before.Activation = nil
 	lastReady := ""
+	bestEffort := guardCleanupMethod() == "best-effort"
 	if record.Activation != nil {
 		lastReady = record.Activation.Observation.LastReadyDigest
+		bestEffort = bestEffort || record.Activation.Observation.BestEffortCleanup
 	}
 	now := time.Now().UTC()
-	record.Activation = &ActivationRecord{Before: &before, Log: filepath.Join("logs", id+".log"), Observation: protocol.ActivationObservation{OperationID: operation, Kind: "migration", Phase: "interrupted", Stage: "cleanup", SelectedDigest: record.ActiveDigest, LastReadyDigest: lastReady, RecoveryRequired: true, OldProcess: "unknown", CandidateProcess: "unknown", StartedAt: now, SettledAt: now, Error: boundedActivationError(cause), BestEffortCleanup: guardCleanupMethod() == "best-effort"}}
+	record.Activation = &ActivationRecord{Before: &before, Log: filepath.Join("logs", id+".log"), Observation: protocol.ActivationObservation{OperationID: operation, Kind: "migration", Phase: "interrupted", Stage: "cleanup", SelectedDigest: record.ActiveDigest, LastReadyDigest: lastReady, RecoveryRequired: true, OldProcess: "unknown", CandidateProcess: "unknown", StartedAt: now, SettledAt: now, Error: boundedActivationError(cause), BestEffortCleanup: bestEffort}}
 	if _, pending := candidate.PendingInventoryMutations[id]; pending {
 		record.ObservationPending = true
 	} else {

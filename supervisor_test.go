@@ -97,7 +97,7 @@ func TestActivationCommitPersistenceFaultFailStopsWithoutTerminalReceipt(t *test
 	if !held(saved) || saved.Activation.Observation.Stage != "readiness" || saved.Activation.Observation.Phase != "activating" || saved.Activation.Receipt != nil || len(store.PendingInventoryMutations()) != 0 {
 		t.Fatalf("persistence fault overwrote the last durable intent: %+v", saved.Activation)
 	}
-	if err := store.verifyInspectionCleanup(inventoryID); err != nil {
+	if err := store.verifyInspectionCleanup(inventoryID, false); err != nil {
 		t.Fatal(err)
 	}
 	execution := store.state.Executions[executionKey(inventoryID, "runtime")]

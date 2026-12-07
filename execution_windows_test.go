@@ -8,6 +8,25 @@ import (
 	"time"
 )
 
+func TestWindowsBestEffortCleanupPinsOnlyItsRootHandle(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "root")
+	command := exec.Command(os.Args[0], "__guard_leaf", marker)
+	configureGuardChild(command, "best-effort")
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := waitForTestPID(t, marker)
+	parentGone := make(chan struct{})
+	close(parentGone)
+	if _, err := superviseGuardTree(command, parentGone, "best-effort"); err != nil {
+		t.Fatal(err)
+	}
+	if processRunning(pid) {
+		t.Fatal("original root process handle was not terminated")
+	}
+	// This test covers the original root handle, not descendant termination.
+}
+
 func TestWindowsExecutionGuardWitnessRequiresEmptyJob(t *testing.T) {
 	if guardCleanupMethod() != "verified" {
 		t.Fatal("native Job Object accounting verification requires an available Job Object")
@@ -20,7 +39,7 @@ func TestWindowsExecutionGuardWitnessRequiresEmptyJob(t *testing.T) {
 	markers := filepath.Join(t.TempDir(), "job-tree")
 	command := exec.Command(os.Args[0], "__guard_tree", markers)
 	command.Stdout, command.Stderr = os.Stdout, os.Stderr
-	execution, err := store.prepareExecution(command, inventoryID, "runtime")
+	execution, err := store.prepareExecution(command, inventoryID, "runtime", true)
 	if err != nil {
 		t.Fatal(err)
 	}

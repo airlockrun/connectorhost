@@ -464,11 +464,20 @@ func writeConnectorStatuses(stdout io.Writer, statuses []connectorhost.LocalConn
 		return encoder.Encode(statuses)
 	}
 	writer := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	if _, err := fmt.Fprintln(writer, "ID\tNAME\tVERSION\tREADINESS\tERROR\tROLLBACK\tSHA256"); err != nil {
+	if _, err := fmt.Fprintln(writer, "ID\tNAME\tVERSION\tREADINESS\tERROR\tROLLBACK\tSHA256\tCLEANUP ASSURANCE"); err != nil {
 		return err
 	}
 	for _, status := range statuses {
-		if _, err := fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%t\t%s\n", status.InstallationID, status.DisplayName, status.ArtifactVersion, status.Readiness, status.Error, status.HasRollback, status.ArtifactDigest); err != nil {
+		assurance := "unreported"
+		if status.Activation != nil {
+			assurance = "verified containment; see process evidence in --json"
+			if status.Activation.BestEffortCleanup {
+				assurance = "best-effort; descendants may survive"
+			} else if status.Activation.OldProcess == "unknown" || status.Activation.CandidateProcess == "unknown" {
+				assurance = "process-tree cleanup unconfirmed"
+			}
+		}
+		if _, err := fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%t\t%s\t%s\n", status.InstallationID, status.DisplayName, status.ArtifactVersion, status.Readiness, status.Error, status.HasRollback, status.ArtifactDigest, assurance); err != nil {
 			return err
 		}
 	}
@@ -658,6 +667,7 @@ Usage:
   airlock-host [--user] connector <install|update|start|rollback|remove|list|status>
   airlock-host [--user | --state-dir DIR] connector start ID --sha256 EXPECTED
     Requires a running daemon. Inspect/repair first; starts only the selected bytes.
+    Check status cleanup assurance: best-effort recovery can leave descendants alive.
   airlock-host version
 
 Standalone mode:

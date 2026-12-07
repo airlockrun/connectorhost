@@ -102,8 +102,10 @@ mean running or ready; external effects are not rolled back.
 Inspect `connector status ID --json`, repair the environment, then deliberately
 invoke `connector start ID --sha256 EXPECTED` to retry the selected bytes with
 their persisted settings, or install a repaired build. Start requires the running
-daemon and verified process-tree cleanup. A cleanup attempt alone never authorizes
-replacement or evidence deletion. Daemon/service restart does not
+daemon and the recorded cleanup assurance. Verified cleanup is preferred. Where
+verified platform containment is unavailable, an exact best-effort attempt receipt
+permits intentional recovery with possible surviving descendants; it is not
+stopped-tree proof. Daemon/service restart does not
 clear a hold.
 Explicit rollback selects the retained previous slot through the same activation
 state machine; failure holds rather than restarting its source. Retained V1 bytes
@@ -113,6 +115,10 @@ A failed manifest inspection can retain staged bytes and bounded digest/error
 evidence without an installed manifest. Explicit `connector remove ID` releases
 that known inspection evidence only after verified cleanup or a kernel reboot.
 Automatic staging cleanup preserves bytes while inspection termination is uncertain.
+Successful best-effort inspection also retains the exact staged executable path;
+selection copies those bytes into the artifact slot instead of unlinking evidence.
+Text status reports cleanup assurance; JSON status includes process evidence and
+the `bestEffortCleanup` qualifier. Inspection failures report fallback uncertainty.
 
 Linux native execution requires procfs. With usable pidfd/subreaper support, a same-binary
 execution guard uses a child subreaper and pidfds to reap the complete descendant
@@ -121,10 +127,14 @@ delegation, extra service or new privilege is required. A missing witness or los
 guard remains uncertain; an empty supervisor map or numeric PID is not cleanup
 proof. Schema-4 migration checkpoints uncontained installations against the current
 kernel boot and holds them until a subsequent host reboot and explicit recovery.
-Native execution is blocked on Darwin and on Linux without verified pidfd/subreaper
-containment. Retained best-effort records remain readable but cannot authorize
-replacement or evidence deletion before a kernel reboot. Missing/foreign receipts
-remain uncertain. Darwin cross-builds do not establish native runtime verification.
+Darwin and Linux without usable pidfd/subreaper containment use labelled best-effort
+process-group cleanup. The direct root remains unreaped until signalling ends, so
+PID/group reuse cannot redirect the signal. Detached descendants may survive.
+Only intentional recovery may accept an exact completed attempt receipt; automatic
+replacement still requires verified cleanup or a kernel reboot. Missing, foreign,
+unfinished and failed receipts remain uncertain. A stronger new guard does not
+erase an earlier residual-descendant qualifier. Darwin cross-builds do not establish
+native runtime verification.
 
 With Job Objects available, the Windows guard starts connector and manifest processes suspended, assigns them
 to a kill-on-close Job Object, and resumes the sole primary thread only after the
@@ -134,8 +144,10 @@ Job Object assignment and suspended-thread resumption can only be exercised by
 tests running on native Windows; builds without a native Windows test run retain
 that runtime-verification limitation.
 
-When Job Object creation is unavailable, native execution is blocked. A pinned
-direct process handle alone does not establish descendant termination.
+When Job Object creation is unavailable, best-effort cleanup terminates only the
+original root process handle. Descendants may survive; its exact attempt receipt
+permits intentional recovery without claiming descendant termination. Each guard's
+cleanup method is fixed by its durable execution record, not switched during cleanup.
 
 The artifact input has no server signature field. Size and SHA-256 are the
 mandatory verification boundary until the control-plane contract supplies a

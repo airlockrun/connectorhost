@@ -53,7 +53,7 @@ func TestExecutionGuardCrashBoundariesAndEscapedDescendants(t *testing.T) {
 			defer store.Close()
 			ctx, cancel := guardedTestStopContext()
 			defer cancel()
-			if err := store.verifyInstallationCleanup(ctx, inventoryID); err != nil {
+			if err := store.verifyInstallationCleanup(ctx, inventoryID, false); err != nil {
 				t.Fatal(err)
 			}
 			for _, pid := range tree {
@@ -89,7 +89,7 @@ func TestExecutionGuardCrashBoundariesAndEscapedDescendants(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer store.Close()
-			if err := store.verifyInstallationCleanup(ctx, inventoryID); err != nil {
+			if err := store.verifyInstallationCleanup(ctx, inventoryID, false); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -158,7 +158,7 @@ func TestExecutionGuardCancellationWaitsForEscapedTree(t *testing.T) {
 	command := exec.Command(os.Args[0], "__guard_tree", markers)
 	command.Stdout = io.Discard
 	command.Stderr = os.Stderr
-	execution, err := store.prepareExecution(command, inventoryID, "runtime")
+	execution, err := store.prepareExecution(command, inventoryID, "runtime", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,11 +254,11 @@ func TestExecutionGuardDeathRetainsUncertaintyWithoutLaunching(t *testing.T) {
 	defer store.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
 	defer cancel()
-	if err := store.verifyInstallationCleanup(ctx, inventoryID); !errors.Is(err, ErrProcessCleanupUncertain) {
+	if err := store.verifyInstallationCleanup(ctx, inventoryID, false); !errors.Is(err, ErrProcessCleanupUncertain) {
 		t.Fatalf("lost guard was accepted as cleanup proof: %v", err)
 	}
 	candidate := exec.Command(os.Args[0], "__guard_leaf", markers+".forbidden")
-	if _, err := store.prepareExecution(candidate, inventoryID, "runtime"); !errors.Is(err, ErrProcessCleanupUncertain) {
+	if _, err := store.prepareExecution(candidate, inventoryID, "runtime", true); !errors.Is(err, ErrProcessCleanupUncertain) {
 		t.Fatalf("uncertain execution authorized a replacement: %v", err)
 	}
 	if _, err := os.Stat(markers + ".forbidden"); !errors.Is(err, os.ErrNotExist) {
@@ -271,7 +271,44 @@ func TestExecutionGuardDeathRetainsUncertaintyWithoutLaunching(t *testing.T) {
 	}
 }
 
-func TestBestEffortReceiptNeverAuthorizesReplacement(t *testing.T) {
+func TestBestEffortGroupCleanupCannotProveEscapedDescendantsStopped(t *testing.T) {
+	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)
+	markers := filepath.Join(t.TempDir(), "escaped")
+	command := exec.Command(os.Args[0], "__guard_tree", markers)
+	configureGuardChild(command, "best-effort")
+	command.Stdout, command.Stderr = os.Stdout, os.Stderr
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	root := waitForTestPID(t, markers+".root")
+	branch := waitForTestPID(t, markers+".branch")
+	leaf := waitForTestPID(t, markers+".leaf")
+	defer func() {
+		var status unix.WaitStatus
+		for _, pid := range []int{branch, leaf} {
+			if err := signalGuardChild(pid); err != nil {
+				t.Error(err)
+				continue
+			}
+			if _, err := unix.Wait4(pid, &status, 0, nil); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	parentGone := make(chan struct{})
+	close(parentGone)
+	if _, err := superviseGuardTree(command, parentGone, "best-effort"); err != nil {
+		t.Fatal(err)
+	}
+	if processRunning(root) || !processRunning(branch) || !processRunning(leaf) {
+		t.Fatal("fallback must stop its pinned root while retaining honest escaped-descendant uncertainty")
+	}
+}
+
+func TestBestEffortReceiptRequiresIntentionalRecoveryAndExactIdentity(t *testing.T) {
 	markers := filepath.Join(t.TempDir(), "best-effort")
 	store, err := OpenStore(t.TempDir())
 	if err != nil {
@@ -298,8 +335,8 @@ func TestBestEffortReceiptNeverAuthorizesReplacement(t *testing.T) {
 	if err := store.verifyExecutionStopped(expected); !errors.Is(err, ErrProcessCleanupUncertain) {
 		t.Fatalf("best-effort attempt fabricated stopped proof: %v", err)
 	}
-	if err := store.verifyExecutionStopped(expected); !errors.Is(err, ErrProcessCleanupUncertain) {
-		t.Fatalf("recovery accepted best-effort receipt: %v", err)
+	if err := store.verifyExecutionCleanup(expected, true); err != nil {
+		t.Fatalf("intentional recovery rejected exact best-effort receipt: %v", err)
 	}
 	store.mu.Lock()
 	store.state.Executions = map[string]ExecutionRecord{executionKey(inventoryID, "runtime"): expected}
@@ -309,18 +346,23 @@ func TestBestEffortReceiptNeverAuthorizesReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	automatic := exec.Command(os.Args[0], "__guard_leaf", markers+".automatic")
-	if _, err := store.prepareExecution(automatic, inventoryID, "runtime"); !errors.Is(err, ErrProcessCleanupUncertain) {
+	if _, err := store.prepareExecution(automatic, inventoryID, "runtime", false); !errors.Is(err, ErrProcessCleanupUncertain) {
 		t.Fatalf("automatic replacement accepted best-effort uncertainty: %v", err)
 	}
 	intentional := exec.Command(os.Args[0], "__guard_leaf", markers+".intentional")
-	if _, err := store.prepareExecution(intentional, inventoryID, "runtime"); !errors.Is(err, ErrProcessCleanupUncertain) {
-		t.Fatalf("explicit replacement accepted best-effort uncertainty: %v", err)
+	next, err := store.prepareExecution(intentional, inventoryID, "runtime", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.close()
+	if next.record.CleanupMethod != guardCleanupMethod() {
+		t.Fatal("new execution did not prefer current verified platform capability")
 	}
 	actual.GuardIdentity = "reused-pid"
 	if err := writeExecutionRecord(store.executionPath(id), actual); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.verifyExecutionStopped(expected); !errors.Is(err, ErrProcessCleanupUncertain) {
+	if err := store.verifyExecutionCleanup(expected, true); !errors.Is(err, ErrProcessCleanupUncertain) {
 		t.Fatalf("best-effort recovery accepted a foreign process identity: %v", err)
 	}
 }

@@ -601,7 +601,7 @@ func TestStoreAccessModeMigration(t *testing.T) {
 					if !ok || !held(migrated) || migrated.Activation.Observation.Phase != "interrupted" || migrated.UncontainedBootID == "" || migrated.AcknowledgedRevision != 0 || migrated.InventoryAcknowledged {
 						t.Fatal("migration did not fence uncontained execution with a fresh unacknowledged hold")
 					}
-					if err := store.verifyInstallationCleanup(t.Context(), inventoryID); !errors.Is(err, ErrProcessCleanupUncertain) {
+					if err := store.verifyInstallationCleanup(t.Context(), inventoryID, false); !errors.Is(err, ErrProcessCleanupUncertain) {
 						t.Fatalf("same-boot migration cleanup = %v", err)
 					}
 					if err := verifyUncontainedCleanup(migrated, "a-distinct-kernel-boot"); err != nil {

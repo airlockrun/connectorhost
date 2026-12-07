@@ -1,23 +1,98 @@
 package connectorhost
 
 import (
+	"errors"
 	"os"
 	"os/exec"
-	"strings"
+	"path/filepath"
 	"testing"
+	"time"
 )
 
-func TestDarwinExecutionRequiresVerifiedContainment(t *testing.T) {
+func TestDarwinExecutionGuardReportsBestEffortInsteadOfStoppedProof(t *testing.T) {
 	store, err := OpenStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	command := exec.Command(os.Args[0])
-	if _, err := store.prepareExecution(command, inventoryID, "runtime"); err == nil || !strings.Contains(err.Error(), "verified process-tree cleanup is unavailable") {
-		t.Fatalf("unverified native execution admitted: %v", err)
+	marker := filepath.Join(t.TempDir(), "root")
+	command := exec.Command(os.Args[0], "__guard_leaf", marker)
+	command.Stdout, command.Stderr = os.Stdout, os.Stderr
+	execution, err := store.prepareExecution(command, inventoryID, "runtime", true)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(store.state.Executions) != 0 {
-		t.Fatal("unsupported containment created execution intent")
+	defer execution.close()
+	input, err := command.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := execution.started(command, input); err != nil {
+		t.Fatal(err)
+	}
+	pid := waitForTestPID(t, marker)
+	if err := execution.stop(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("guard did not settle best-effort cancellation")
+	}
+	if processRunning(pid) {
+		t.Fatal("pinned direct root remained alive after cancellation")
+	}
+	witness, err := readExecutionRecord(store.executionPath(execution.record.ID))
+	if err != nil || witness.Stopped || !witness.CleanupAttempted || witness.CleanupMethod != "best-effort" {
+		t.Fatalf("incorrect cleanup assurance: %+v, %v", witness, err)
+	}
+	if err := store.verifyExecutionStopped(execution.record); !errors.Is(err, ErrProcessCleanupUncertain) {
+		t.Fatalf("process-group cleanup fabricated descendant proof: %v", err)
+	}
+	if err := store.verifyExecutionCleanup(execution.record, true); err != nil {
+		t.Fatalf("intentional recovery rejected exact best-effort attempt: %v", err)
+	}
+	if _, err := store.prepareExecution(exec.Command(os.Args[0]), inventoryID, "runtime", false); !errors.Is(err, ErrProcessCleanupUncertain) {
+		t.Fatalf("automatic replacement accepted uncertain descendants: %v", err)
+	}
+}
+
+func TestDarwinStageRetainsExactInspectedExecutableOnSuccess(t *testing.T) {
+	root := t.TempDir()
+	store, err := OpenStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	record, err := NewArtifactInstaller(store, nil).StageLocal(t.Context(), LocalArtifactInput{InstallationID: inventoryID, SourcePath: os.Args[0]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inspection := store.state.Inspections[inventoryID]
+	execution := store.state.Executions[executionKey(inventoryID, "inspection")]
+	for _, path := range []string{execution.Executable, store.Executable(record)} {
+		if err := verifyArtifactFile(path, record.ActiveDigest); err != nil {
+			t.Fatalf("actual inspected or selected bytes lost: %v", err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newTestHost(store, nil).CleanupStaging()
+	if err := verifyArtifactFile(execution.Executable, record.ActiveDigest); err != nil {
+		t.Fatalf("reopened cleanup discarded unverified inspected executable: %v", err)
+	}
+	if store.state.Inspections[inventoryID] != inspection {
+		t.Fatal("reopened cleanup replaced the exact inspection intent")
 	}
 }

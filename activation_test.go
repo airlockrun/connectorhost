@@ -15,6 +15,35 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestActivationPreservesBestEffortQualifierAcrossSupersession(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	prior := store.newActivation(inventoryTestRecord(inventoryID), "start", nil)
+	prior.Activation.Observation.BestEffortCleanup = true
+	prior.Activation.Observation.OldProcess = "unknown"
+	if err := store.beginActivation(prior); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.settleActivation(prior, nil); err != nil {
+		t.Fatal(err)
+	}
+	selected, _ := store.Connector(inventoryID)
+	next := store.newActivation(selected, "start", nil)
+	if !next.Activation.Observation.BestEffortCleanup {
+		t.Fatal("new containment capability fabricated proof for older residual descendants")
+	}
+	if err := store.holdUnverifiedSupervision(inventoryID, ErrProcessCleanupUncertain); err != nil {
+		t.Fatal(err)
+	}
+	held, _ := store.Connector(inventoryID)
+	if held.Activation == nil || !held.Activation.Observation.BestEffortCleanup || !held.Activation.Observation.RecoveryRequired {
+		t.Fatal("supervision hold lost residual-descendant qualifier")
+	}
+}
+
 func TestActivationSettlementPreservesFailureStageAndReceipt(t *testing.T) {
 	for _, test := range []struct {
 		stage string
@@ -134,7 +163,7 @@ func TestMigrationCheckpointsUnattributedInterruptedNativeExecution(t *testing.T
 			t.Fatal("migration lost unknown execution or fabricated an installed manifest")
 		}
 		command := exec.Command(os.Args[0])
-		if _, err := store.prepareExecution(command, otherInventoryID, "inspection"); !errors.Is(err, ErrProcessCleanupUncertain) {
+		if _, err := store.prepareExecution(command, otherInventoryID, "inspection", true); !errors.Is(err, ErrProcessCleanupUncertain) {
 			t.Fatalf("unattributed upgrade execution authorized native code: %v", err)
 		}
 		if len(store.state.Executions) != 0 {

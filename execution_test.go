@@ -2,14 +2,130 @@ package connectorhost
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"testing"
 	"time"
+
+	"github.com/airlockrun/agentsdk/connector/protocol"
 )
+
+func TestBestEffortAttemptNeverAutomaticallyClearsFailureHold(t *testing.T) {
+	for _, phase := range []string{"failed", "interrupted"} {
+		t.Run(phase, func(t *testing.T) {
+			store, err := OpenStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			record := store.newActivation(inventoryTestRecord(inventoryID), "start", nil)
+			record.Activation.Observation.Phase = phase
+			record.Activation.Observation.Stage = "cleanup"
+			record.Activation.Observation.BestEffortCleanup = true
+			record.Activation.Observation.OldProcess = "unknown"
+			record.Activation.Observation.CandidateProcess = "unknown"
+			record.Activation.Observation.SettledAt = time.Now().UTC()
+			record.Activation.Observation.Error = "cleanup remains unverified"
+			if err := store.PutLocalConnector(record); err != nil {
+				t.Fatal(err)
+			}
+			boot, err := guardBootID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			execution := ExecutionRecord{ID: otherInventoryID, InstallationID: inventoryID, Purpose: "runtime", BootID: boot, GuardPID: os.Getpid(), GuardIdentity: "exact-birth", Armed: true, Executable: os.Args[0], CleanupMethod: "best-effort", CleanupAttempted: true}
+			if err := os.MkdirAll(filepath.Dir(store.executionPath(execution.ID)), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeExecutionRecord(store.executionPath(execution.ID), execution); err != nil {
+				t.Fatal(err)
+			}
+			store.mu.Lock()
+			store.state.Executions = map[string]ExecutionRecord{executionKey(inventoryID, "runtime"): execution}
+			err = store.saveLocked()
+			store.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			supervisor := NewSupervisor(store, nil)
+			defer supervisor.Close(context.Background())
+			if err := supervisor.StartAll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := supervisor.StartFailure(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := supervisor.Start(t.Context(), inventoryID); !errors.Is(err, ErrRecoveryRequired) {
+				t.Fatalf("automatic start bypassed hold: %v", err)
+			}
+			current, _ := store.Connector(inventoryID)
+			if !held(current) || current.Activation.Observation != record.Activation.Observation || store.state.Executions[executionKey(inventoryID, "runtime")].ID != execution.ID || len(supervisor.children) != 0 {
+				t.Fatal("automatic recovery consumed exact attempt evidence or released the hold")
+			}
+			if err := protocol.ValidateActivationObservation(current.Activation.Observation, current.ActiveDigest); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCleanupReceiptPolicyNeverRelaxesVerifiedExecution(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	boot, err := guardBootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := ExecutionRecord{ID: inventoryID, InstallationID: otherInventoryID, Purpose: "runtime", BootID: boot, GuardPID: os.Getpid(), GuardIdentity: "exact-birth", Armed: true, Executable: os.Args[0], CleanupMethod: "best-effort"}
+	if err := os.MkdirAll(filepath.Dir(store.executionPath(base.ID)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name        string
+		change      func(*ExecutionRecord, *ExecutionRecord)
+		intentional bool
+		valid       bool
+	}{
+		{"automatic refuses attempt", func(e, a *ExecutionRecord) { a.CleanupAttempted = true }, false, false},
+		{"intentional exact attempt", func(e, a *ExecutionRecord) { a.CleanupAttempted = true }, true, true},
+		{"unfinished attempt", func(e, a *ExecutionRecord) {}, true, false},
+		{"failed attempt", func(e, a *ExecutionRecord) { a.CleanupAttempted = true; a.Error = "cleanup failed" }, true, false},
+		{"foreign PID birth", func(e, a *ExecutionRecord) { a.CleanupAttempted = true; a.GuardIdentity = "reused-pid" }, true, false},
+		{"foreign executable", func(e, a *ExecutionRecord) { a.CleanupAttempted = true; a.Executable += ".other" }, true, false},
+		{"foreign operation", func(e, a *ExecutionRecord) { a.CleanupAttempted = true; a.ID = otherInventoryID }, true, false},
+		{"best-effort cannot claim stopped", func(e, a *ExecutionRecord) { a.CleanupAttempted = true; a.Stopped = true }, true, false},
+		{"verified requires proof even intentionally", func(e, a *ExecutionRecord) {
+			e.CleanupMethod = "verified"
+			a.CleanupMethod = "verified"
+			a.CleanupAttempted = true
+		}, true, false},
+		{"verified exact proof", func(e, a *ExecutionRecord) {
+			e.CleanupMethod = "verified"
+			a.CleanupMethod = "verified"
+			a.Stopped = true
+		}, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			expected, actual := base, base
+			test.change(&expected, &actual)
+			if err := writeExecutionRecord(store.executionPath(expected.ID), actual); err != nil {
+				t.Fatal(err)
+			}
+			err := store.verifyExecutionCleanup(expected, test.intentional)
+			if (err == nil) != test.valid || err != nil && !errors.Is(err, ErrProcessCleanupUncertain) {
+				t.Fatalf("valid=%t: %v", test.valid, err)
+			}
+		})
+	}
+}
 
 func runExecutionTestHelper(arguments []string) (bool, int) {
 	if len(arguments) < 2 {
@@ -63,7 +179,7 @@ func runExecutionTestHelper(arguments []string) (bool, int) {
 		defer store.Close()
 		command := exec.Command(os.Args[0], "__guard_tree", arguments[2])
 		command.Stdout, command.Stderr = io.Discard, os.Stderr
-		execution, err := store.prepareExecution(command, inventoryID, "runtime")
+		execution, err := store.prepareExecution(command, inventoryID, "runtime", true)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return true, 1

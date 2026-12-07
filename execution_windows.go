@@ -31,6 +31,9 @@ func guardSupported() error {
 	if err == nil {
 		return windows.CloseHandle(job)
 	}
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_NOT_SUPPORTED) {
+		return nil
+	}
 	return fmt.Errorf("connectorhost: inspect Job Object cleanup capability: %w", err)
 }
 func guardCleanupMethod() string {
@@ -44,11 +47,15 @@ func guardCleanupMethod() string {
 	}
 	return "verified"
 }
-func initializeGuard() error { return nil }
+func initializeGuard(cleanupMethod string) error { return nil }
 func configureGuardCommand(command *exec.Cmd) {
 	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP}
 }
-func configureGuardChild(command *exec.Cmd) {
+func configureGuardChild(command *exec.Cmd, cleanupMethod string) {
+	if cleanupMethod == "best-effort" {
+		command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP}
+		return
+	}
 	configureContainedCommand(command)
 }
 
@@ -77,7 +84,25 @@ func guardIdentity(pid int) (string, error) {
 	return strconv.FormatUint(uint64(created.HighDateTime)<<32|uint64(created.LowDateTime), 10), nil
 }
 
-func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}) (int, error) {
+func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}, cleanupMethod string) (int, error) {
+	if cleanupMethod == "best-effort" {
+		waited := make(chan error, 1)
+		go func() { waited <- command.Wait() }()
+		select {
+		case <-parentGone:
+			// os.Process holds the original process handle, not a reused PID.
+			// Killing this root cannot establish descendant termination.
+			if err := command.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				return 1, err
+			}
+			<-waited
+		case <-waited:
+		}
+		if command.ProcessState == nil {
+			return 1, errors.New("connectorhost: best-effort root wait has no process state")
+		}
+		return command.ProcessState.ExitCode(), nil
+	}
 	job, err := startWindowsContainedCommand(command)
 	if err != nil {
 		_ = command.Wait()

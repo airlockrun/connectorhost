@@ -126,7 +126,7 @@ func (i *ArtifactInstaller) stage(ctx context.Context, installationID, filename,
 	if len(settings) > protocol.MaxJobPayloadBytes || !json.Valid(settings) {
 		return ConnectorRecord{}, errors.New("connectorhost: settings must be bounded valid JSON")
 	}
-	if err := i.store.verifyInspectionCleanup(installationID); err != nil {
+	if err := i.store.verifyInspectionCleanup(installationID, true); err != nil {
 		return ConnectorRecord{}, err
 	}
 	root := filepath.Join(i.store.root, "connectors", installationID)
@@ -146,7 +146,7 @@ func (i *ArtifactInstaller) stage(ctx context.Context, installationID, filename,
 	defer func() {
 		// The actual inspected executable is evidence until cleanup is proven.
 		// Persistence uncertainty also retains bytes for state reconciliation.
-		if errors.Is(failure, ErrActivationPersistence) || i.store.verifyInspectionCleanup(installationID) != nil {
+		if errors.Is(failure, ErrActivationPersistence) || i.store.verifyInspectionCleanup(installationID, false) != nil {
 			return
 		}
 		_ = os.Remove(temporaryName)
@@ -167,8 +167,10 @@ func (i *ArtifactInstaller) stage(ctx context.Context, installationID, filename,
 	if err := os.Chmod(temporaryName, 0o700); err != nil {
 		return ConnectorRecord{}, err
 	}
-	if err := syncDirectory(stagingDirectory); err != nil {
-		return ConnectorRecord{}, err
+	for _, path := range []string{stagingDirectory, root, filepath.Dir(root)} {
+		if err := syncDirectory(path); err != nil {
+			return ConnectorRecord{}, err
+		}
 	}
 	if err := i.store.recordInspection(installationID, actualDigest); err != nil {
 		return ConnectorRecord{}, err
@@ -201,7 +203,15 @@ func (i *ArtifactInstaller) stage(ctx context.Context, installationID, filename,
 	}
 	if !reused {
 		destination = filepath.Join(directory, filename)
-		if err := replaceFile(temporaryName, destination); err != nil {
+		// An uncertain inspection keeps its exact executable path as evidence.
+		// Copy into the selected artifact slot without unlinking those bytes.
+		var err error
+		if i.store.verifyInspectionCleanup(installationID, false) != nil {
+			err = copyInspectionArtifact(temporaryName, destination)
+		} else {
+			err = replaceFile(temporaryName, destination)
+		}
+		if err != nil {
 			return ConnectorRecord{}, err
 		}
 		if err := syncDirectory(directory); err != nil {
@@ -223,6 +233,24 @@ func (i *ArtifactInstaller) stage(ctx context.Context, installationID, filename,
 		Manifest:       manifest,
 		InstalledAt:    time.Now().UTC(),
 	}, nil
+}
+
+func copyInspectionArtifact(source, destination string) error {
+	input, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	output, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o700)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(output, input)
+	syncErr, closeErr := output.Sync(), output.Close()
+	if err := errors.Join(copyErr, syncErr, closeErr); err != nil {
+		return errors.Join(err, os.Remove(destination))
+	}
+	return nil
 }
 
 func reusableArtifact(directory, digest string) (string, bool, error) {
@@ -317,15 +345,20 @@ func validateManifestTarget(manifest protocol.Manifest) error {
 	return fmt.Errorf("connectorhost: candidate does not declare host target %s", hostTarget)
 }
 
-func inspectManifest(parent context.Context, executable string, store *Store, installationID string) (protocol.Manifest, error) {
+func inspectManifest(parent context.Context, executable string, store *Store, installationID string) (manifest protocol.Manifest, failure error) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	command := exec.Command(executable, "manifest")
-	execution, err := store.prepareExecution(command, installationID, "inspection")
+	execution, err := store.prepareExecution(command, installationID, "inspection", true)
 	if err != nil {
 		return protocol.Manifest{}, err
 	}
 	defer execution.close()
+	defer func() {
+		if failure != nil && execution.record.Armed && execution.record.CleanupMethod == "best-effort" {
+			failure = fmt.Errorf("connectorhost: inspection uses best-effort cleanup; descendants may survive; retained bytes require intentional recovery: %w", failure)
+		}
+	}()
 	controlInput, err := command.StdinPipe()
 	if err != nil {
 		return protocol.Manifest{}, err
@@ -385,7 +418,7 @@ func inspectManifest(parent context.Context, executable string, store *Store, in
 		cleanupErr := store.verifyExecutionStopped(execution.record)
 		return protocol.Manifest{}, errors.Join(ctx.Err(), cleanupErr)
 	}
-	if err := store.verifyExecutionStopped(execution.record); err != nil {
+	if err := store.verifyExecutionCleanup(execution.record, true); err != nil {
 		return protocol.Manifest{}, err
 	}
 	if waitErr != nil {
@@ -397,7 +430,6 @@ func inspectManifest(parent context.Context, executable string, store *Store, in
 	if stderr.overflow {
 		return protocol.Manifest{}, errors.New("connectorhost: candidate manifest stderr exceeds size limit")
 	}
-	var manifest protocol.Manifest
 	decoder := json.NewDecoder(bytes.NewReader(stdout.Bytes()))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&manifest); err != nil {

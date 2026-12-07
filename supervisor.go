@@ -108,7 +108,7 @@ func (s *Supervisor) Start(ctx context.Context, id string) error {
 	if held(record) {
 		return ErrRecoveryRequired
 	}
-	if err := s.stop(ctx, id); err != nil {
+	if err := s.stop(ctx, id, false); err != nil {
 		if errors.Is(err, ErrProcessCleanupUncertain) {
 			if holdErr := s.store.holdUnverifiedSupervision(id, err); holdErr != nil {
 				return errors.Join(err, holdErr)
@@ -117,7 +117,7 @@ func (s *Supervisor) Start(ctx context.Context, id string) error {
 		}
 		return err
 	}
-	child, err := s.launch(ctx, record)
+	child, err := s.launch(ctx, record, false)
 	if err != nil {
 		s.mu.Lock()
 		s.failures[id] = err.Error()
@@ -158,7 +158,7 @@ func (s *Supervisor) Activate(ctx context.Context, record ConnectorRecord) error
 		s.mu.RUnlock()
 		if evidence.CandidateProcess == "unknown" || evidence.OldProcess == "unknown" && !owned {
 			cleanupCtx, cancel := context.WithTimeout(ctx, childStopTimeout)
-			err := s.store.verifyInstallationCleanup(cleanupCtx, record.InstallationID)
+			err := s.store.verifyInstallationCleanup(cleanupCtx, record.InstallationID, true)
 			cancel()
 			if err != nil {
 				return err
@@ -186,7 +186,7 @@ func (s *Supervisor) Activate(ctx context.Context, record ConnectorRecord) error
 	if err := s.store.beginActivation(record); err != nil {
 		return err
 	}
-	if err := s.stop(ctx, record.InstallationID); err != nil {
+	if err := s.stop(ctx, record.InstallationID, true); err != nil {
 		return errors.Join(err, s.store.settleActivation(record, err))
 	}
 	record.Activation.Observation.OldProcess = "stopped"
@@ -197,7 +197,7 @@ func (s *Supervisor) Activate(ctx context.Context, record ConnectorRecord) error
 	if err := s.store.PutConnector(record); err != nil {
 		return fmt.Errorf("%w: %w", ErrActivationPersistence, err)
 	}
-	child, err := s.launch(ctx, record)
+	child, err := s.launch(ctx, record, true)
 	if err != nil {
 		if errors.Is(err, ErrActivationPersistence) {
 			return err
@@ -221,7 +221,7 @@ func (s *Supervisor) Activate(ctx context.Context, record ConnectorRecord) error
 	return nil
 }
 
-func (s *Supervisor) launch(ctx context.Context, record ConnectorRecord) (*childProcess, error) {
+func (s *Supervisor) launch(ctx context.Context, record ConnectorRecord, intentional bool) (*childProcess, error) {
 	if !runnableConnector(record) {
 		return nil, ErrIncompatibleChild
 	}
@@ -231,7 +231,7 @@ func (s *Supervisor) launch(ctx context.Context, record ConnectorRecord) (*child
 	}
 	command := exec.Command(executable)
 	command.Dir = filepath.Dir(executable)
-	execution, err := s.store.prepareExecution(command, record.InstallationID, "runtime")
+	execution, err := s.store.prepareExecution(command, record.InstallationID, "runtime", intentional)
 	if err != nil {
 		return nil, err
 	}
@@ -445,7 +445,7 @@ func (s *Supervisor) watch(id string, child *childProcess) {
 			s.lifecycle.Unlock()
 			return
 		}
-		next, launchErr := s.launch(s.ctx, record)
+		next, launchErr := s.launch(s.ctx, record, false)
 		if launchErr != nil {
 			s.mu.Lock()
 			s.failures[id] = launchErr.Error()
@@ -521,22 +521,22 @@ func (s *Supervisor) settleChild(child *childProcess) error {
 func (s *Supervisor) Stop(ctx context.Context, id string) error {
 	s.lifecycle.Lock()
 	defer s.lifecycle.Unlock()
-	return s.stop(ctx, id)
+	return s.stop(ctx, id, true)
 }
 
-func (s *Supervisor) stop(ctx context.Context, id string) error {
+func (s *Supervisor) stop(ctx context.Context, id string, intentional bool) error {
 	cleanupCtx, cancel := context.WithTimeout(ctx, childStopTimeout)
 	defer cancel()
 	s.mu.Lock()
 	child := s.children[id]
 	s.mu.Unlock()
 	if child == nil {
-		return s.store.verifyInstallationCleanup(cleanupCtx, id)
+		return s.store.verifyInstallationCleanup(cleanupCtx, id, intentional)
 	}
 	if err := stopChild(cleanupCtx, child); err != nil {
 		return err
 	}
-	if err := s.store.verifyInstallationCleanup(cleanupCtx, id); err != nil {
+	if err := s.store.verifyInstallationCleanup(cleanupCtx, id, intentional); err != nil {
 		return err
 	}
 	s.mu.Lock()

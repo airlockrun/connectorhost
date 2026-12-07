@@ -2,6 +2,8 @@ package connectorhost
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,31 @@ import (
 
 	"github.com/airlockrun/agentsdk/connector/protocol"
 )
+
+func TestCopyInspectionArtifactPreservesActualInspectedBytes(t *testing.T) {
+	root := t.TempDir()
+	source, destination := filepath.Join(root, "inspected"), filepath.Join(root, "selected")
+	body := []byte("retained executable evidence")
+	if err := os.WriteFile(source, body, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyInspectionArtifact(source, destination); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(body)
+	for _, path := range []string{source, destination} {
+		if err := verifyArtifactFile(path, hex.EncodeToString(digest[:])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := copyInspectionArtifact(source, destination); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("copy overwrote an existing artifact: %v", err)
+	}
+	actual, err := os.ReadFile(source)
+	if err != nil || string(actual) != string(body) {
+		t.Fatalf("copy failure discarded inspected evidence: %q, %v", actual, err)
+	}
+}
 
 func TestStageLocalRetainsActualExecutableAfterGuardDeath(t *testing.T) {
 	if runtime.GOOS != "linux" {
