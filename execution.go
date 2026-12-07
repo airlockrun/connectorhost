@@ -260,12 +260,13 @@ func (execution *ownedExecution) waitCleanup(ctx context.Context, intentional bo
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		if err := execution.store.verifyExecutionCleanup(execution.record, intentional); err == nil {
+		err := execution.store.verifyExecutionCleanup(execution.record, intentional)
+		if err == nil {
 			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return errors.Join(ErrProcessCleanupUncertain, ctx.Err())
+			return errors.Join(ErrProcessCleanupUncertain, err, ctx.Err())
 		case <-tick.C:
 		}
 	}
