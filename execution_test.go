@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,6 +125,32 @@ func TestCleanupReceiptPolicyNeverRelaxesVerifiedExecution(t *testing.T) {
 				t.Fatalf("valid=%t: %v", test.valid, err)
 			}
 		})
+	}
+}
+
+func TestWaitCleanupRetainsExactWitnessFailureOnCancellation(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	boot, err := guardBootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := ExecutionRecord{ID: inventoryID, InstallationID: otherInventoryID, Purpose: "runtime", BootID: boot, GuardPID: os.Getpid(), GuardIdentity: "exact-birth", Armed: true, Executable: os.Args[0], CleanupMethod: "best-effort", Error: "native cleanup failed"}
+	if err := os.MkdirAll(filepath.Dir(store.executionPath(record.ID)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeExecutionRecord(store.executionPath(record.ID), record); err != nil {
+		t.Fatal(err)
+	}
+	execution := ownedExecution{store: store, record: record}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err = execution.waitCleanup(ctx, true)
+	if !errors.Is(err, ErrProcessCleanupUncertain) || !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), record.Error) {
+		t.Fatalf("cleanup wait lost its exact failure: %v", err)
 	}
 }
 
