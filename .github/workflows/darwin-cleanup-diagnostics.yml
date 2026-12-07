@@ -2,6 +2,9 @@ name: Darwin retained-group diagnostics
 
 on:
   workflow_dispatch:
+  push:
+    branches: [validation/native-recovery-fixes]
+    paths: [.github/workflows/darwin-cleanup-diagnostics.yml]
 
 permissions:
   contents: read
