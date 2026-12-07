@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: b803cde92a590def65c5adb6d47c4785928c9768
+          ref: 71cbad24bb3d4b60a3907535c377e8b9a8cf8760
           path: connectorhost
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
