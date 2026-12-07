@@ -8,12 +8,110 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/airlockrun/agentsdk/connector/protocol"
 	"github.com/google/uuid"
 )
+
+type failedActivationInput struct{}
+
+func (failedActivationInput) Write([]byte) (int, error) {
+	return 0, errors.New("injected stop write failure")
+}
+func (failedActivationInput) Close() error { return nil }
+
+func TestSupervisorActivationPersistsActualFailureStage(t *testing.T) {
+	for _, stage := range []string{"stopping", "launching", "readiness", "cleanup"} {
+		t.Run(stage, func(t *testing.T) {
+			store, err := OpenStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			record := stageSupervisorTestConnector(t, store, inventoryID, json.RawMessage(`{}`))
+			supervisor := NewSupervisor(store, nil)
+			defer supervisor.Close(context.Background())
+			t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
+			if stage == "stopping" || stage == "cleanup" {
+				child := &childProcess{input: failedActivationInput{}, encoder: protocol.NewChildEncoder(failedActivationInput{}), processDone: make(chan error), outputDone: make(chan struct{}), active: map[string]protocol.JobRequest{"attempt": {JobID: uuid.NewString(), AttemptToken: uuid.NewString()}}}
+				var stopped sync.Once
+				child.terminate = func() error {
+					stopped.Do(func() { close(child.processDone); close(child.outputDone) })
+					if stage == "cleanup" {
+						return ErrProcessCleanupUncertain
+					}
+					return nil
+				}
+				supervisor.children[inventoryID] = child
+			}
+			if stage == "launching" {
+				if err := os.WriteFile(filepath.Join(store.Root(), "logs"), []byte("block log directory"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if stage == "readiness" {
+				t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_READINESS", "fail")
+			}
+			record = store.newActivation(record, "install", &protocol.ActiveAttempt{JobID: uuid.NewString(), AttemptToken: uuid.NewString()})
+			if err := supervisor.Activate(t.Context(), record); err == nil {
+				t.Fatal("injected activation fault succeeded")
+			}
+			saved, _ := store.Connector(inventoryID)
+			if !held(saved) || saved.Activation.Observation.Stage != stage || saved.Activation.Receipt == nil || saved.Activation.Receipt.Status != "error" {
+				t.Fatalf("incorrect persisted failure stage/receipt: %+v", saved.Activation)
+			}
+			mutations := store.PendingInventoryMutations()
+			if len(mutations) != 1 || mutations[0].Activation == nil || mutations[0].Activation.Stage != stage {
+				t.Fatalf("incorrect public stage: %+v", mutations)
+			}
+		})
+	}
+}
+
+func TestActivationCommitPersistenceFaultFailStopsWithoutTerminalReceipt(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	record := stageSupervisorTestConnector(t, store, inventoryID, json.RawMessage(`{}`))
+	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
+	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_BLOCK_COMMIT_STATE", filepath.Join(store.Root(), "host.json"))
+	host := newTestHost(store, nil)
+	defer host.Close(context.Background())
+	if err := host.activate(t.Context(), record, "install", nil); !errors.Is(err, ErrActivationPersistence) {
+		t.Fatalf("commit persistence fault = %v", err)
+	}
+	select {
+	case err := <-host.outputFailure:
+		if !errors.Is(err, ErrActivationPersistence) {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("commit persistence fault did not request daemon fail-stop")
+	}
+	saved, _ := store.Connector(inventoryID)
+	if !held(saved) || saved.Activation.Observation.Stage != "readiness" || saved.Activation.Observation.Phase != "activating" || saved.Activation.Receipt != nil || len(store.PendingInventoryMutations()) != 0 {
+		t.Fatalf("persistence fault overwrote the last durable intent: %+v", saved.Activation)
+	}
+	if err := store.verifyInspectionCleanup(inventoryID, true); err != nil {
+		t.Fatal(err)
+	}
+	execution := store.state.Executions[executionKey(inventoryID, "runtime")]
+	if err := store.verifyExecutionCleanup(execution, true); err != nil {
+		t.Fatalf("uncommitted child lacks a completed cleanup attempt: %v", err)
+	}
+	wantProofErr := error(nil)
+	if guardCleanupMethod() == "best-effort" {
+		wantProofErr = ErrProcessCleanupUncertain
+	}
+	if err := store.verifyExecutionStopped(execution); !errors.Is(err, wantProofErr) {
+		t.Fatalf("uncommitted child cleanup proof = %v, want %v", err, wantProofErr)
+	}
+}
 
 func TestSupervisorChildProtocolIsIndependentOfManagement(t *testing.T) {
 	for _, test := range []struct {
@@ -30,7 +128,7 @@ func TestSupervisorChildProtocolIsIndependentOfManagement(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer store.Close()
-			record := stageSupervisorTestConnector(t, store, "version-fixture", json.RawMessage(`{}`))
+			record := stageSupervisorTestConnector(t, store, uuid.NewString(), json.RawMessage(`{}`))
 			if err := store.PutConnector(record); err != nil {
 				t.Fatal(err)
 			}
@@ -38,7 +136,7 @@ func TestSupervisorChildProtocolIsIndependentOfManagement(t *testing.T) {
 			t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD_VERSION", test.childVersion)
 			supervisor := NewSupervisor(store, nil)
 			defer supervisor.Close(context.Background())
-			err = supervisor.Start(t.Context(), record.InstallationID)
+			err = supervisor.Activate(t.Context(), store.newActivation(record, "install", nil))
 			if (err == nil) != test.valid {
 				t.Fatalf("child handshake %s: %v", test.childVersion, err)
 			}
@@ -78,13 +176,23 @@ func TestPreservedV1StateDoesNotPreventHostStartup(t *testing.T) {
 				t.Fatal(err)
 			}
 			record := stageSupervisorTestConnector(t, store, uuid.NewString(), json.RawMessage(`{}`))
+			t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
+			installed := NewSupervisor(store, nil)
+			if err := installed.Activate(t.Context(), store.newActivation(record, "install", nil)); err != nil {
+				t.Fatal(err)
+			}
+			if err := installed.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			record, _ = store.Connector(record.InstallationID)
+			record.Activation = nil
 			v1 := record.Manifest
 			v1.ProtocolMajor = 1
 			v1.Features = []string{"hosted-child-v1"}
 			if activeV1 {
 				record.Manifest = v1
 			} else {
-				v1.ArtifactDigest = strings.Repeat("a", 64)
+				v1.ArtifactDigest = record.ActiveDigest
 				record.PreviousDigest = v1.ArtifactDigest
 				record.PreviousFilename = record.Filename
 				record.PreviousManifest = &v1
@@ -135,11 +243,35 @@ func TestPreservedV1StateDoesNotPreventHostStartup(t *testing.T) {
 				t.Fatalf("statuses = %+v", statuses)
 			}
 			if activeV1 {
-				if statuses[0].Readiness != protocol.ReadinessIncompatible || statuses[0].Manifest.ProtocolMajor != 1 {
+				wantReadiness := protocol.ReadinessIncompatible
+				wantStartErr := ErrIncompatibleChild
+				if guardCleanupMethod() == "best-effort" {
+					wantReadiness, wantStartErr = protocol.ReadinessUnhealthy, ErrRecoveryRequired
+					selected, _ := store.Connector(record.InstallationID)
+					if !held(selected) || !selected.Activation.Observation.BestEffortCleanup {
+						t.Fatal("V1 startup lost its unverified native inspection hold")
+					}
+				}
+				if statuses[0].Readiness != wantReadiness || statuses[0].Manifest.ProtocolMajor != 1 {
 					t.Fatalf("V1 installation was executable or relabeled: %+v", statuses[0])
 				}
-				if err := supervisor.Start(t.Context(), record.InstallationID); !errors.Is(err, ErrIncompatibleChild) {
+				if err := supervisor.Start(t.Context(), record.InstallationID); !errors.Is(err, wantStartErr) {
 					t.Fatalf("V1 startup = %v", err)
+				}
+				selected, _ := store.Connector(record.InstallationID)
+				if err := supervisor.Activate(t.Context(), store.newActivation(selected, "start", nil)); !errors.Is(err, ErrIncompatibleChild) {
+					t.Fatalf("intentional V1 activation = %v", err)
+				}
+			} else if guardCleanupMethod() == "best-effort" {
+				selected, _ := store.Connector(record.InstallationID)
+				if !held(selected) || statuses[0].Readiness != protocol.ReadinessUnhealthy {
+					t.Fatalf("best-effort inspection permitted automatic V2 startup: %+v", statuses[0])
+				}
+				if err := supervisor.Activate(t.Context(), store.newActivation(selected, "start", nil)); err != nil {
+					t.Fatalf("V1 rollback blocked intentional V2 activation: %v", err)
+				}
+				if supervisor.Statuses()[0].Readiness != protocol.ReadinessReady {
+					t.Fatal("intentional V2 activation was not ready")
 				}
 			} else if statuses[0].Readiness != protocol.ReadinessReady {
 				t.Fatalf("V1 rollback blocked V2 activation: %+v", statuses[0])
@@ -157,7 +289,7 @@ func TestChildInitializationWriteHonorsDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	record := stageSupervisorTestConnector(t, store, "blocked-initialize", json.RawMessage(`"`+strings.Repeat("x", 900<<10)+`"`))
+	record := stageSupervisorTestConnector(t, store, uuid.NewString(), json.RawMessage(`"`+strings.Repeat("x", 900<<10)+`"`))
 	if err := store.PutConnector(record); err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +298,7 @@ func TestChildInitializationWriteHonorsDeadline(t *testing.T) {
 	supervisor := NewSupervisor(store, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	started := time.Now()
-	err = supervisor.Start(ctx, record.InstallationID)
+	_, err = supervisor.launch(ctx, record, true)
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("start error = %v", err)
@@ -182,14 +314,14 @@ func TestChildCancellationWritesHonorShutdownDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	record := stageSupervisorTestConnector(t, store, "blocked-cancel", json.RawMessage(`{}`))
+	record := stageSupervisorTestConnector(t, store, uuid.NewString(), json.RawMessage(`{}`))
 	if err := store.PutConnector(record); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
 	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_STOP_READING", "1")
 	supervisor := NewSupervisor(store, nil)
-	if err := supervisor.Start(t.Context(), record.InstallationID); err != nil {
+	if err := supervisor.Activate(t.Context(), store.newActivation(record, "install", nil)); err != nil {
 		t.Fatal(err)
 	}
 	supervisor.mu.RLock()
@@ -241,7 +373,7 @@ func TestActivateRejectsDuplicateBeforeLaunch(t *testing.T) {
 	}
 	supervisor := NewSupervisor(store, nil)
 	duplicate := inventoryTestRecord(otherInventoryID)
-	err = supervisor.Activate(t.Context(), duplicate, func() error { t.Fatal("duplicate reached persistence"); return nil })
+	err = supervisor.Activate(t.Context(), duplicate)
 	if err == nil || !strings.Contains(err.Error(), "duplicate installations") {
 		t.Fatalf("admission must precede executable lookup and launch: %v", err)
 	}
@@ -253,7 +385,7 @@ func TestConnectorDescendantsTerminateWithChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	record := stageSupervisorTestConnector(t, store, "descendant", json.RawMessage(`{}`))
+	record := stageSupervisorTestConnector(t, store, uuid.NewString(), json.RawMessage(`{}`))
 	if err := store.PutConnector(record); err != nil {
 		t.Fatal(err)
 	}
@@ -261,11 +393,13 @@ func TestConnectorDescendantsTerminateWithChild(t *testing.T) {
 	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
 	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_DESCENDANT_PATH", pidPath)
 	supervisor := NewSupervisor(store, nil)
-	if err := supervisor.Start(t.Context(), record.InstallationID); err != nil {
+	if err := supervisor.Activate(t.Context(), store.newActivation(record, "install", nil)); err != nil {
 		t.Fatal(err)
 	}
 	pid := waitForTestPID(t, pidPath)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// Allow root and guard race-runtime exit flushes, retaining a bounded
+	// shutdown and an independent descendant-liveness assertion.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	if err := supervisor.Close(ctx); err != nil {
 		cancel()
 		t.Fatal(err)
@@ -298,7 +432,7 @@ func TestParentExitCleansDescendantBeforeDrainingBufferedCompletion(t *testing.T
 		t.Fatal(err)
 	}
 	defer store.Close()
-	record := stageSupervisorTestConnector(t, store, "parent-exit", json.RawMessage(`{}`))
+	record := stageSupervisorTestConnector(t, store, uuid.NewString(), json.RawMessage(`{}`))
 	if err := store.PutConnector(record); err != nil {
 		t.Fatal(err)
 	}
@@ -306,6 +440,8 @@ func TestParentExitCleansDescendantBeforeDrainingBufferedCompletion(t *testing.T
 	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
 	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_DESCENDANT_PATH", pidPath)
 	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_EXIT_AFTER_JOB", "1")
+	completionGate := filepath.Join(t.TempDir(), "complete")
+	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_COMPLETION_CONTINUE_PATH", completionGate)
 	sink := &drainingSink{event: make(chan struct{}), release: make(chan struct{}), completionSink: completionSink{done: make(chan protocol.JobCompletion, 2)}}
 	supervisor := NewSupervisor(store, sink)
 	defer func() {
@@ -322,7 +458,7 @@ func TestParentExitCleansDescendantBeforeDrainingBufferedCompletion(t *testing.T
 			close(sink.release)
 		}
 	}()
-	if err := supervisor.Start(t.Context(), record.InstallationID); err != nil {
+	if err := supervisor.Activate(t.Context(), store.newActivation(record, "install", nil)); err != nil {
 		t.Fatal(err)
 	}
 	pid := waitForTestPID(t, pidPath)
@@ -336,6 +472,9 @@ func TestParentExitCleansDescendantBeforeDrainingBufferedCompletion(t *testing.T
 	case <-sink.event:
 	case <-time.After(5 * time.Second):
 		t.Fatal("child did not emit progress")
+	}
+	if err := os.WriteFile(completionGate, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	select {
 	case <-child.processDone:
@@ -360,6 +499,23 @@ func TestParentExitCleansDescendantBeforeDrainingBufferedCompletion(t *testing.T
 	}
 	deadline = time.Now().Add(5 * time.Second)
 	for {
+		if guardCleanupMethod() == "best-effort" {
+			selected, _ := store.Connector(record.InstallationID)
+			if held(selected) {
+				supervisor.mu.RLock()
+				unchanged := supervisor.children[record.InstallationID] == child
+				supervisor.mu.RUnlock()
+				if !unchanged {
+					t.Fatal("best-effort parent exit automatically replaced its child")
+				}
+				if err := supervisor.Start(t.Context(), record.InstallationID); !errors.Is(err, ErrRecoveryRequired) {
+					t.Fatalf("automatic best-effort replacement = %v", err)
+				}
+				if err := supervisor.Activate(t.Context(), store.newActivation(selected, "start", nil)); err != nil {
+					t.Fatalf("intentional best-effort replacement = %v", err)
+				}
+			}
+		}
 		supervisor.mu.RLock()
 		restarted := supervisor.children[record.InstallationID] != child
 		supervisor.mu.RUnlock()

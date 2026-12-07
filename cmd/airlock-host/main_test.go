@@ -18,8 +18,32 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/airlockrun/agentsdk/connector/protocol"
 	connectorhost "github.com/airlockrun/connectorhost"
 )
+
+func TestConnectorStatusReportsActualCleanupAssurance(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		observation *protocol.ActivationObservation
+		want        string
+	}{
+		{"unreported", nil, "unreported"},
+		{"verified containment", &protocol.ActivationObservation{OldProcess: "stopped", CandidateProcess: "running"}, "verified containment"},
+		{"uncertain", &protocol.ActivationObservation{OldProcess: "unknown"}, "process-tree cleanup unconfirmed"},
+		{"best-effort", &protocol.ActivationObservation{BestEffortCleanup: true, OldProcess: "unknown"}, "best-effort; descendants may survive"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var output bytes.Buffer
+			if err := writeConnectorStatuses(&output, []connectorhost.LocalConnectorStatus{{InstallationID: "installation", Activation: test.observation}}, false); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(output.String(), test.want) {
+				t.Fatalf("cleanup guarantee not disclosed: %s", output.String())
+			}
+		})
+	}
+}
 
 func TestAccessCommandUsesControlServerWhenStoreIsLocked(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "instance")

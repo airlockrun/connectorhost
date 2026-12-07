@@ -444,10 +444,7 @@ func TestPendingRemovalRejectsInstallationIDReuse(t *testing.T) {
 	}
 	defer store.Close()
 	supervisor := NewSupervisor(store, nil)
-	err = supervisor.Activate(t.Context(), record, func() error {
-		t.Fatal("removed ID reached activation persistence")
-		return nil
-	})
+	err = supervisor.Activate(t.Context(), record)
 	if err == nil || !strings.Contains(err.Error(), "pending removal acknowledgement") {
 		t.Fatalf("prelaunch admission: %v", err)
 	}
@@ -595,16 +592,29 @@ func TestStoreAccessModeMigration(t *testing.T) {
 				if mode == "update_only" {
 					state.AccessMode = AccessUpdates
 				}
-				if version == 1 {
-					record.InventoryAcknowledged = true
-				}
 				for range 2 {
 					store, err := OpenStore(root)
 					if err != nil {
 						t.Fatal(err)
 					}
-					if !reflect.DeepEqual(store.state, state) {
-						t.Error("migration changed state beyond version, mode, and v1 inventory acknowledgement")
+					migrated, ok := store.Connector(inventoryID)
+					if !ok || !held(migrated) || migrated.Activation.Observation.Phase != "interrupted" || migrated.UncontainedBootID == "" || migrated.AcknowledgedRevision != 0 || migrated.InventoryAcknowledged {
+						t.Fatal("migration did not fence uncontained execution with a fresh unacknowledged hold")
+					}
+					if err := store.verifyInstallationCleanup(t.Context(), inventoryID, false); !errors.Is(err, ErrProcessCleanupUncertain) {
+						t.Fatalf("same-boot migration cleanup = %v", err)
+					}
+					if err := verifyUncontainedCleanup(migrated, "a-distinct-kernel-boot"); err != nil {
+						t.Fatalf("reboot boundary cleanup = %v", err)
+					}
+					migrated.Activation, migrated.UncontainedBootID = nil, ""
+					migrated.InventoryAcknowledged = record.InventoryAcknowledged
+					if !reflect.DeepEqual(migrated, record) {
+						t.Fatal("migration changed retained artifact, settings, or provenance slots")
+					}
+					mutation := store.state.PendingInventoryMutations[inventoryID]
+					if mutation.Revision <= state.MutationRevision || mutation.Activation == nil || !mutation.Activation.RecoveryRequired {
+						t.Fatal("migration lacks a fresh held inventory observation")
 					}
 					if err := store.Close(); err != nil {
 						t.Fatal(err)
@@ -673,7 +683,7 @@ func TestStorePersistsManagementOutcomesUntilAcknowledged(t *testing.T) {
 	if err != nil || !found || loaded.Status != "success" || decodeErr != nil || output.ExitCode != 0 {
 		t.Fatalf("loadManagementOutcome() = %+v, %t, %v", loaded, found, err)
 	}
-	if err := store.removeManagementOutcome(outcome.JobID); err != nil {
+	if err := store.removeManagementOutcome(outcome); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, err := store.loadManagementOutcome(outcome.JobID); err != nil || found {

@@ -34,6 +34,7 @@ type Host struct {
 	enrollmentMu       sync.Mutex
 	credentialsReady   chan struct{}
 	managementMu       sync.Mutex
+	runningShell       *protocol.ActiveAttempt // guarded by managementMu
 	activeManagementMu sync.RWMutex
 	activeManagement   map[string]protocol.ActiveAttempt
 	managementCancels  map[string]context.CancelFunc
@@ -115,6 +116,8 @@ func (h *Host) serveRemote(ctx context.Context) error {
 	for {
 		select {
 		case err := <-h.outputFailure:
+			return err
+		case err := <-h.supervisor.persistenceFailure:
 			return err
 		default:
 		}
@@ -261,6 +264,9 @@ func (h *Host) runSession(hostCtx, sessionCtx context.Context, client *ControlCl
 	case err := <-h.outputFailure:
 		h.outputFailure <- err
 		return err
+	case err := <-h.supervisor.persistenceFailure:
+		h.supervisor.persistenceFailure <- err
+		return err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -347,6 +353,9 @@ func (h *Host) flushInventoryMutations(ctx context.Context, client *ControlClien
 			defer wait.Done()
 			for mutation := range work {
 				if mutation.ManagementAttempt != nil {
+					if record, exists := h.store.Connector(mutation.InstallationID); exists && record.Activation != nil && record.Activation.Receipt != nil && record.Activation.Receipt.JobID == mutation.ManagementAttempt.JobID && !record.Activation.ReceiptAcknowledged {
+						continue
+					}
 					_, found, err := h.store.loadManagementOutcome(mutation.ManagementAttempt.JobID)
 					if err != nil {
 						failures <- fmt.Errorf("load inventory mutation %s revision %d management outcome: %w", mutation.InstallationID, mutation.Revision, err)
@@ -507,6 +516,8 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 	defer h.managementMu.Unlock()
 	completion := protocol.HostManagementCompletion{JobID: job.JobID, AttemptToken: job.AttemptToken, Status: "error"}
 	sendCompletion := true
+	var journal managementOutcome
+	ownsTerminalJournal := false
 	defer func() {
 		if completion.Status == "success" {
 			h.logger.Info("management work completed", "kind", kind, "job_id", job.JobID, "connector_id", connectorID, "status", completion.Status)
@@ -516,10 +527,21 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 		if !sendCompletion {
 			return
 		}
-		if err := retryControl(context.WithoutCancel(parent), func(ctx context.Context) error { return h.controlClient().ManagementCompletion(ctx, completion) }); err == nil {
-			_ = h.store.removeManagementOutcome(job.JobID)
+		if err := retryControl(context.WithoutCancel(parent), func(ctx context.Context) error { return h.controlClient().ManagementCompletion(ctx, completion) }); err == nil && ownsTerminalJournal {
+			if err := h.acknowledgeManagementOutcome(journal); err != nil {
+				h.logger.Error("remove acknowledged management outcome", "job_id", job.JobID, "error", err)
+			}
 		}
 	}()
+	if h.runningShell != nil {
+		completion.Error = "connectorhost: another management shell attempt is executing"
+		return
+	}
+	if err := h.mirrorActivationReceipts(); err != nil {
+		sendCompletion = false
+		h.failActivationPersistence(err)
+		return
+	}
 	_, exists := h.store.Connector(connectorID)
 	if !AllowsRemoteManagement(h.store.AccessMode(), kind, exists) {
 		completion.Error = "connectorhost: local access policy denied management work"
@@ -541,6 +563,10 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 			completion.Error = "connectorhost: management job identity conflicts with its local journal"
 			return
 		}
+		if journal.AttemptToken != job.AttemptToken {
+			completion.Error = "connectorhost: retained outcome belongs to another attempt; inspect reconciliation without replay"
+			return
+		}
 		if journal.Status == "running" {
 			if err := h.recoverInterruptedManagement(ctx); err != nil {
 				sendCompletion = false
@@ -552,26 +578,13 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 				return
 			}
 		}
-		if journal.Status == "success" && journal.InventoryRevision != 0 && journal.AttemptToken != completion.AttemptToken {
-			// A replacement attempt must bind its inventory to the new delivery fence.
-			current, exists := h.store.Connector(connectorID)
-			if !exists {
-				sendCompletion = false
-				return
-			}
-			if err := h.store.PutRemoteTransition(current, protocol.ActiveAttempt{JobID: job.JobID, AttemptToken: job.AttemptToken}); err != nil {
-				sendCompletion = false
-				return
-			}
-			journal.InventoryRevision = h.remoteInventoryRevision(connectorID, job.JobID)
-		}
-		journal.AttemptToken = job.AttemptToken
 		if err := h.store.saveManagementOutcome(journal); err != nil {
 			sendCompletion = false
 			return
 		}
 		completion.InventoryRevision = journal.InventoryRevision
 		completion.Status, completion.Output, completion.Error = journal.Status, journal.Output, journal.Error
+		ownsTerminalJournal = true
 		return
 	}
 	journal = managementOutcome{JobID: job.JobID, AttemptToken: job.AttemptToken, Kind: kind, ConnectorID: connectorID, Status: "running"}
@@ -590,7 +603,12 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 		return h.controlClient().ManagementEvent(ctx, job.JobID, protocol.HostManagementEvent{AttemptToken: job.AttemptToken, Sequence: 1, Phase: "started", Time: time.Now().UTC()})
 	}); err != nil {
 		completion.Error = err.Error()
-		_ = h.store.removeManagementOutcome(job.JobID)
+		journal.Status, journal.Error = completion.Status, completion.Error
+		if err := h.store.saveManagementOutcome(journal); err != nil {
+			sendCompletion = false
+		} else {
+			ownsTerminalJournal = true
+		}
 		return
 	}
 	var output any
@@ -601,10 +619,20 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 		if decodeErr := strictJSON(job.Input, &input); decodeErr != nil {
 			err = decodeErr
 		} else {
-			output, err = ExecuteShell(ctx, input, func(processID int) error {
-				journal.ProcessID = processID
-				return h.store.saveManagementOutcome(journal)
-			})
+			// Shells can invoke authenticated local lifecycle operations. Keep their
+			// exact execution ownership while those operations take managementMu.
+			h.runningShell = &protocol.ActiveAttempt{JobID: job.JobID, AttemptToken: job.AttemptToken}
+			h.managementMu.Unlock()
+			func() {
+				defer h.managementMu.Lock()
+				output, err = ExecuteShell(ctx, input, func(processID int) error {
+					h.managementMu.Lock()
+					defer h.managementMu.Unlock()
+					journal.ProcessID = processID
+					return h.store.saveManagementOutcome(journal)
+				})
+			}()
+			h.runningShell = nil
 			journal.ProcessID = 0
 		}
 	case protocol.HostWorkConnectorInstall, protocol.HostWorkConnectorUpdate:
@@ -616,20 +644,41 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 				err = errors.New("connectorhost: management connector ID does not match artifact input")
 			} else {
 				input.InstallationID = connectorID
-				persist := func(record ConnectorRecord) error {
-					return h.store.PutRemoteTransition(record, protocol.ActiveAttempt{JobID: job.JobID, AttemptToken: job.AttemptToken})
-				}
-				err = h.installRemote(ctx, input, kind == protocol.HostWorkConnectorUpdate, persist)
+				err = h.installRemote(ctx, input, kind == protocol.HostWorkConnectorUpdate, &protocol.ActiveAttempt{JobID: job.JobID, AttemptToken: job.AttemptToken})
 			}
 		}
 	case protocol.HostWorkConnectorRemove:
 		err = h.remove(ctx, connectorID, false)
 	case protocol.HostWorkConnectorRollback:
-		err = h.rollback(ctx, connectorID, func(record ConnectorRecord) error {
-			return h.store.PutRemoteTransition(record, protocol.ActiveAttempt{JobID: job.JobID, AttemptToken: job.AttemptToken})
-		})
+		var input protocol.ConnectorLifecycleInput
+		if decodeErr := strictJSON(job.Input, &input); decodeErr != nil {
+			err = decodeErr
+		} else if err = h.checkBaseline(input.Baseline, connectorID); err == nil {
+			current, _ := h.store.Connector(connectorID)
+			if current.PreviousManifest == nil || !manifestsEqual(*current.PreviousManifest, input.ExpectedManifest) {
+				err = errors.New("connectorhost: rollback candidate differs from the authorized manifest")
+			} else {
+				err = h.rollback(ctx, connectorID, &protocol.ActiveAttempt{JobID: job.JobID, AttemptToken: job.AttemptToken})
+			}
+		}
 	default:
 		err = fmt.Errorf("connectorhost: unsupported management work %q", kind)
+	}
+	if errors.Is(err, ErrActivationPersistence) {
+		sendCompletion = false
+		h.failActivationPersistence(err)
+		return
+	}
+	if current, exists := h.store.Connector(connectorID); exists && current.Activation != nil && current.Activation.Receipt != nil && current.Activation.Receipt.JobID == job.JobID && current.Activation.Receipt.AttemptToken == job.AttemptToken {
+		completion = *current.Activation.Receipt
+		journal = activationOutcome(current)
+		if saveErr := h.store.saveManagementOutcome(journal); saveErr != nil {
+			sendCompletion = false
+			h.failActivationPersistence(saveErr)
+		} else {
+			ownsTerminalJournal = true
+		}
+		return
 	}
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -644,17 +693,16 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 		journal.Status, journal.Error = completion.Status, completion.Error
 		if saveErr := h.store.saveManagementOutcome(journal); saveErr != nil {
 			sendCompletion = false
+		} else {
+			ownsTerminalJournal = true
 		}
 		return
 	}
 	completion.Status = "success"
 	if kind == protocol.HostWorkConnectorInstall || kind == protocol.HostWorkConnectorUpdate || kind == protocol.HostWorkConnectorRollback {
-		journal.InventoryRevision = h.remoteInventoryRevision(connectorID, job.JobID)
-		completion.InventoryRevision = journal.InventoryRevision
-		if journal.InventoryRevision == 0 {
-			sendCompletion = false
-			return
-		}
+		sendCompletion = false
+		h.failActivationPersistence(errors.New("connectorhost: successful lifecycle work has no authoritative receipt"))
+		return
 	}
 	if output != nil {
 		completion.Output, err = json.Marshal(output)
@@ -665,6 +713,8 @@ func (h *Host) handleManagement(parent context.Context, kind protocol.HostWorkKi
 	journal.Status, journal.Output, journal.Error = completion.Status, completion.Output, completion.Error
 	if err := h.store.saveManagementOutcome(journal); err != nil {
 		sendCompletion = false
+	} else {
+		ownsTerminalJournal = true
 	}
 }
 
@@ -682,7 +732,9 @@ func (h *Host) flushManagementOutcomes(ctx context.Context) {
 		err := h.controlClient().ManagementCompletion(requestCtx, completion)
 		cancel()
 		if err == nil {
-			_ = h.store.removeManagementOutcome(outcome.JobID)
+			if err := h.acknowledgeManagementOutcome(outcome); err != nil {
+				h.logger.Error("remove acknowledged management outcome", "job_id", outcome.JobID, "error", err)
+			}
 		}
 	}
 }
@@ -696,6 +748,12 @@ func (h *Host) recoverManagementOutcomes(ctx context.Context) {
 }
 
 func (h *Host) recoverInterruptedManagement(ctx context.Context) error {
+	if err := h.store.recoverActivationIntents(); err != nil {
+		return err
+	}
+	if err := h.mirrorActivationReceipts(); err != nil {
+		return err
+	}
 	outcomes, err := h.store.managementOutcomes()
 	if err != nil {
 		return err
@@ -704,95 +762,40 @@ func (h *Host) recoverInterruptedManagement(ctx context.Context) error {
 		if outcome.Status != "running" {
 			continue
 		}
+		if outcome.Kind == protocol.HostWorkShell && h.runningShell != nil &&
+			h.runningShell.JobID == outcome.JobID && h.runningShell.AttemptToken == outcome.AttemptToken {
+			continue
+		}
 		outcome.Status, outcome.Error = "error", "connectorhost: management operation was interrupted"
 		if outcome.Kind == protocol.HostWorkShell {
 			if err := terminateInterruptedShell(outcome.ProcessID); err != nil {
 				outcome.Error = err.Error()
+			} else {
+				outcome.ProcessID = 0
 			}
-			outcome.ProcessID = 0
 			if err := h.store.saveManagementOutcome(outcome); err != nil {
 				return err
 			}
 			continue
 		}
 		current, exists := h.store.Connector(outcome.ConnectorID)
-		switch outcome.Kind {
-		case protocol.HostWorkConnectorInstall:
-			if !outcome.ConnectorExisted && exists {
-				if startErr := h.supervisor.Start(ctx, outcome.ConnectorID); startErr == nil {
-					outcome.Status, outcome.Error = "success", ""
-				} else {
-					if err := h.store.RemoveRemoteConnector(outcome.ConnectorID); err != nil {
-						return err
-					}
-					if err := os.RemoveAll(filepath.Join(h.store.root, "connectors", outcome.ConnectorID)); err != nil {
-						return err
-					}
-					outcome.Error = startErr.Error()
-				}
+		if exists && current.Activation == nil {
+			current = h.store.newActivation(current, "migration", nil)
+			if outcome.ConnectorBefore != nil {
+				before := cloneRecord(*outcome.ConnectorBefore)
+				before.Activation = nil
+				current.Activation.Before = &before
 			}
-		case protocol.HostWorkConnectorUpdate:
-			activated := outcome.ConnectorBefore != nil && exists && h.remoteInventoryRevision(outcome.ConnectorID, outcome.JobID) != 0
-			if activated {
-				if startErr := h.supervisor.Start(ctx, outcome.ConnectorID); startErr == nil {
-					outcome.Status, outcome.Error = "success", ""
-				} else {
-					outcome.Error = startErr.Error()
-				}
-			}
-			if outcome.Status != "success" && outcome.ConnectorBefore != nil {
-				if err := h.store.PutRemoteConnector(*outcome.ConnectorBefore); err != nil {
-					return err
-				}
-				_ = h.supervisor.Start(ctx, outcome.ConnectorID)
-			}
-		case protocol.HostWorkConnectorRollback:
-			activated := outcome.ConnectorBefore != nil && exists && rollbackSlotsSwapped(current, *outcome.ConnectorBefore)
-			if activated {
-				if startErr := h.supervisor.Start(ctx, outcome.ConnectorID); startErr == nil {
-					outcome.Status, outcome.Error = "success", ""
-				} else {
-					outcome.Error = startErr.Error()
-				}
-			}
-			if outcome.Status != "success" && outcome.ConnectorBefore != nil {
-				if err := h.store.PutRemoteConnector(*outcome.ConnectorBefore); err != nil {
-					return err
-				}
-				_ = h.supervisor.Start(ctx, outcome.ConnectorID)
-			}
-		case protocol.HostWorkConnectorRemove:
-			if !exists {
-				if err := os.RemoveAll(filepath.Join(h.store.root, "connectors", outcome.ConnectorID)); err != nil {
-					return err
-				}
-				outcome.Status, outcome.Error = "success", ""
-			} else if h.remove(ctx, outcome.ConnectorID, false) == nil {
-				outcome.Status, outcome.Error = "success", ""
-			}
-		default:
-			outcome.Error = "connectorhost: unsupported interrupted management operation"
-		}
-		if outcome.Status == "success" && (outcome.Kind == protocol.HostWorkConnectorUpdate || outcome.Kind == protocol.HostWorkConnectorRollback) {
-			outcome.InventoryRevision = h.remoteInventoryRevision(outcome.ConnectorID, outcome.JobID)
-			if outcome.InventoryRevision == 0 {
-				return errors.New("connectorhost: recovered management transition has no durable inventory")
+			if err := h.store.settleActivation(current, errors.Join(errActivationInterrupted, ErrProcessCleanupUncertain)); err != nil {
+				return err
 			}
 		}
+		outcome.Error = "connectorhost: management interrupted; effects are unknown; explicit recovery required"
 		if err := h.store.saveManagementOutcome(outcome); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func rollbackSlotsSwapped(current, before ConnectorRecord) bool {
-	return before.PreviousManifest != nil && current.PreviousManifest != nil &&
-		current.ActiveDigest == before.PreviousDigest && current.PreviousDigest == before.ActiveDigest &&
-		current.Filename == before.PreviousFilename && current.PreviousFilename == before.Filename &&
-		settingsEqual(current.Settings, before.PreviousSettings) && settingsEqual(current.PreviousSettings, before.Settings) &&
-		slices.Equal(current.StorageOrigins, before.PreviousStorageOrigins) && slices.Equal(current.PreviousStorageOrigins, before.StorageOrigins) &&
-		manifestsEqual(current.Manifest, *before.PreviousManifest) && manifestsEqual(*current.PreviousManifest, before.Manifest)
 }
 
 func settingsEqual(left, right json.RawMessage) bool {
@@ -805,21 +808,15 @@ func settingsEqual(left, right json.RawMessage) bool {
 }
 
 func manifestsEqual(left, right protocol.Manifest) bool {
-	leftJSON, leftErr := json.Marshal(left)
-	rightJSON, rightErr := json.Marshal(right)
-	return leftErr == nil && rightErr == nil && bytes.Equal(leftJSON, rightJSON)
+	return protocol.EquivalentManifests(left, right)
 }
 
-func (h *Host) remoteInventoryRevision(connectorID, jobID string) uint64 {
-	for _, mutation := range h.store.PendingInventoryMutations() {
-		if mutation.InstallationID == connectorID && mutation.ManagementAttempt != nil && mutation.ManagementAttempt.JobID == jobID {
-			return mutation.Revision
+func (h *Host) installRemote(ctx context.Context, input protocol.ConnectorArtifactInput, update bool, attempt *protocol.ActiveAttempt) (failure error) {
+	defer func() {
+		if errors.Is(failure, ErrActivationPersistence) {
+			h.failActivationPersistence(failure)
 		}
-	}
-	return 0
-}
-
-func (h *Host) installRemote(ctx context.Context, input protocol.ConnectorArtifactInput, update bool, persist func(ConnectorRecord) error) error {
+	}()
 	if err := validateHostStorageOrigins(input.StorageOrigins); err != nil {
 		return fmt.Errorf("connectorhost: artifact storage origins: %w", err)
 	}
@@ -833,6 +830,19 @@ func (h *Host) installRemote(ctx context.Context, input protocol.ConnectorArtifa
 	if !update && len(h.store.Connectors()) >= protocol.MaxHostedConnectors {
 		return errors.New("connectorhost: connector installation limit reached")
 	}
+	if input.ExpectedManifest == nil || protocol.ValidateManifest(*input.ExpectedManifest) != nil || input.ExpectedManifest.ArtifactDigest != input.SHA256 {
+		return errors.New("connectorhost: remote activation requires its exact authorized candidate manifest")
+	}
+	if update {
+		if input.Baseline == nil {
+			return errors.New("connectorhost: update requires an immutable acknowledged baseline")
+		}
+		if err := h.checkBaseline(*input.Baseline, input.InstallationID); err != nil {
+			return err
+		}
+	} else if input.Baseline != nil {
+		return errors.New("connectorhost: install cannot carry an installed baseline")
+	}
 	settings := input.Settings
 	if len(settings) == 0 && exists {
 		settings = old.Settings
@@ -840,8 +850,13 @@ func (h *Host) installRemote(ctx context.Context, input protocol.ConnectorArtifa
 	}
 	record, err := h.installer.Stage(ctx, input, settings)
 	if err != nil {
-		h.cleanupStagingFailure(input.InstallationID, old, exists)
+		if !errors.Is(err, ErrActivationPersistence) {
+			h.cleanupStagingFailure(input.InstallationID, old, exists)
+		}
 		return err
+	}
+	if !manifestsEqual(record.Manifest, *input.ExpectedManifest) {
+		return errors.New("connectorhost: staged candidate differs from the authorized full manifest")
 	}
 	if exists {
 		record.DisplayName = old.DisplayName
@@ -851,15 +866,17 @@ func (h *Host) installRemote(ctx context.Context, input protocol.ConnectorArtifa
 		previousManifest := old.Manifest
 		record.PreviousManifest = &previousManifest
 	}
-	if err := h.supervisor.Activate(ctx, record, func() error { return persist(record) }); err != nil {
-		restoreErr := h.store.rewriteCurrentState()
-		if exists {
-			restoreErr = errors.Join(restoreErr, h.supervisor.Start(context.Background(), old.InstallationID))
-			h.cleanupFailedCandidate(old, record)
-		} else {
-			_ = os.RemoveAll(filepath.Join(h.store.root, "connectors", record.InstallationID))
+	if update {
+		if err := h.checkBaseline(*input.Baseline, input.InstallationID); err != nil {
+			return err
 		}
-		return errors.Join(fmt.Errorf("connectorhost: candidate activation failed and was rolled back: %w", err), restoreErr)
+	}
+	activationKind := "install"
+	if update {
+		activationKind = "update"
+	}
+	if err := h.activate(ctx, record, activationKind, attempt); err != nil {
+		return err
 	}
 	h.cleanupConnectorArtifacts(record)
 	return nil
@@ -878,9 +895,19 @@ func (h *Host) remove(ctx context.Context, id string, local bool) error {
 		}
 	}
 	if _, exists := h.store.Connector(id); !exists {
+		if err := h.supervisor.Stop(ctx, id); err != nil {
+			return err
+		}
+		removed, err := h.store.removeUninstalledEvidence(id, local)
+		if err != nil {
+			return err
+		}
+		if removed {
+			return os.RemoveAll(filepath.Join(h.store.root, "connectors", id))
+		}
 		if !local {
 			// A failed install can reserve a server slot without a local record.
-			return h.supervisor.Stop(ctx, id)
+			return nil
 		}
 		return fmt.Errorf("connectorhost: connector %q is not installed", id)
 	}
@@ -897,7 +924,6 @@ func (h *Host) remove(ctx context.Context, id string, local bool) error {
 		err = h.store.RemoveRemoteConnector(id)
 	}
 	if err != nil {
-		_ = h.supervisor.Start(context.Background(), id)
 		return err
 	}
 	return os.RemoveAll(filepath.Join(h.store.root, "connectors", id))
@@ -906,10 +932,10 @@ func (h *Host) remove(ctx context.Context, id string, local bool) error {
 func (h *Host) Rollback(ctx context.Context, id string) error {
 	h.managementMu.Lock()
 	defer h.managementMu.Unlock()
-	return h.rollback(ctx, id, h.store.PutLocalConnector)
+	return h.rollback(ctx, id, nil)
 }
 
-func (h *Host) rollback(ctx context.Context, id string, persist func(ConnectorRecord) error) error {
+func (h *Host) rollback(ctx context.Context, id string, attempt *protocol.ActiveAttempt) error {
 	if err := validateInventoryInstallationID(id); err != nil {
 		return err
 	}
@@ -926,11 +952,8 @@ func (h *Host) rollback(ctx context.Context, id string, persist func(ConnectorRe
 	record.StorageOrigins, record.PreviousStorageOrigins = record.PreviousStorageOrigins, record.StorageOrigins
 	currentManifest := record.Manifest
 	record.Manifest, record.PreviousManifest = *record.PreviousManifest, &currentManifest
-	if err := h.supervisor.Activate(ctx, record, func() error { return persist(record) }); err != nil {
-		restoreErr := h.store.rewriteCurrentState()
-		restoreErr = errors.Join(restoreErr, h.supervisor.Start(context.Background(), id))
-		h.cleanupFailedCandidate(record, record)
-		return errors.Join(fmt.Errorf("connectorhost: rollback candidate failed readiness and active slot was restored: %w", err), restoreErr)
+	if err := h.activate(ctx, record, "rollback", attempt); err != nil {
+		return err
 	}
 	h.cleanupConnectorArtifacts(record)
 	return nil
@@ -942,7 +965,12 @@ func (h *Host) InstallLocal(ctx context.Context, input LocalArtifactInput, updat
 	return h.installLocal(ctx, input, update)
 }
 
-func (h *Host) installLocal(ctx context.Context, input LocalArtifactInput, update bool) (ConnectorRecord, error) {
+func (h *Host) installLocal(ctx context.Context, input LocalArtifactInput, update bool) (record ConnectorRecord, failure error) {
+	defer func() {
+		if errors.Is(failure, ErrActivationPersistence) {
+			h.failActivationPersistence(failure)
+		}
+	}()
 	if err := validateInventoryInstallationID(input.InstallationID); err != nil {
 		return ConnectorRecord{}, err
 	}
@@ -961,7 +989,9 @@ func (h *Host) installLocal(ctx context.Context, input LocalArtifactInput, updat
 	}
 	record, err := h.installer.StageLocal(ctx, input)
 	if err != nil {
-		h.cleanupStagingFailure(input.InstallationID, old, exists)
+		if !errors.Is(err, ErrActivationPersistence) {
+			h.cleanupStagingFailure(input.InstallationID, old, exists)
+		}
 		return ConnectorRecord{}, err
 	}
 	if exists {
@@ -973,15 +1003,12 @@ func (h *Host) installLocal(ctx context.Context, input LocalArtifactInput, updat
 		previousManifest := old.Manifest
 		record.PreviousManifest = &previousManifest
 	}
-	if err := h.supervisor.Activate(ctx, record, func() error { return h.store.PutLocalConnector(record) }); err != nil {
-		restoreErr := h.store.rewriteCurrentState()
-		if exists {
-			restoreErr = errors.Join(restoreErr, h.supervisor.Start(context.Background(), old.InstallationID))
-			h.cleanupFailedCandidate(old, record)
-		} else {
-			_ = os.RemoveAll(filepath.Join(h.store.root, "connectors", record.InstallationID))
-		}
-		return ConnectorRecord{}, errors.Join(fmt.Errorf("connectorhost: candidate activation failed and was rolled back: %w", err), restoreErr)
+	activationKind := "install"
+	if update {
+		activationKind = "update"
+	}
+	if err := h.activate(ctx, record, activationKind, nil); err != nil {
+		return ConnectorRecord{}, err
 	}
 	h.cleanupConnectorArtifacts(record)
 	return record, nil
@@ -992,6 +1019,12 @@ func (h *Host) Close(ctx context.Context) error {
 }
 
 func (h *Host) cleanupConnectorArtifacts(record ConnectorRecord) {
+	if current, exists := h.store.Connector(record.InstallationID); exists {
+		record = current
+	}
+	if held(record) {
+		return
+	}
 	directory := filepath.Join(h.store.root, "connectors", record.InstallationID, "artifacts")
 	entries, err := os.ReadDir(directory)
 	if err != nil {
@@ -1004,15 +1037,12 @@ func (h *Host) cleanupConnectorArtifacts(record ConnectorRecord) {
 	}
 }
 
-func (h *Host) cleanupFailedCandidate(active, candidate ConnectorRecord) {
-	if candidate.ActiveDigest != active.ActiveDigest && candidate.ActiveDigest != active.PreviousDigest {
-		_ = os.RemoveAll(filepath.Join(h.store.root, "connectors", candidate.InstallationID, "artifacts", candidate.ActiveDigest))
-	}
-	_ = os.RemoveAll(filepath.Join(h.store.root, "connectors", candidate.InstallationID, "staging"))
-}
-
 func (h *Host) cleanupStagingFailure(id string, active ConnectorRecord, exists bool) {
 	if validateInstallationID(id) != nil {
+		return
+	}
+	if err := h.store.verifyInspectionCleanup(id, false); err != nil {
+		h.logger.Warn("retain staging while native inspection cleanup is uncertain", "installation_id", id, "error", err)
 		return
 	}
 	directory := filepath.Join(h.store.root, "connectors", id)
@@ -1034,6 +1064,10 @@ func (h *Host) CleanupStaging() {
 		return
 	}
 	for _, entry := range entries {
+		if err := h.store.verifyInspectionCleanup(entry.Name(), false); err != nil {
+			h.logger.Warn("retain staging while native inspection cleanup is uncertain", "installation_id", entry.Name(), "error", err)
+			continue
+		}
 		record, exists := h.store.Connector(entry.Name())
 		if !exists || !entry.IsDir() {
 			_ = os.RemoveAll(filepath.Join(directory, entry.Name()))

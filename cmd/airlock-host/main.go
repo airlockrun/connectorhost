@@ -22,6 +22,9 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "__airlock_guard" {
+		os.Exit(connectorhost.RunExecutionGuard(os.Args[2], os.Stdin, os.Stdout, os.Stderr))
+	}
 	handled, err := runNativeService(os.Args[1:])
 	if handled {
 		if err != nil {
@@ -301,7 +304,7 @@ func accessCommand(root string, args []string, stdout io.Writer) error {
 
 func connectorCommand(root string, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("airlock-host: connector requires install, update, rollback, remove, list, or status")
+		return errors.New("airlock-host: connector requires install, update, start, rollback, remove, list, or status")
 	}
 	switch args[0] {
 	case "install":
@@ -377,6 +380,29 @@ func connectorCommand(root string, args []string, stdout, stderr io.Writer) erro
 			func(ctx context.Context, host *connectorhost.Host, _ *connectorhost.Store) error {
 				return host.LocalUpdate(ctx, request)
 			})
+	case "start":
+		if len(args) < 2 {
+			return errors.New("airlock-host: connector start requires an installation ID and --sha256 EXPECTED")
+		}
+		set := flag.NewFlagSet("connector start", flag.ContinueOnError)
+		set.SetOutput(stderr)
+		digest := set.String("sha256", "", "required exact selected lowercase SHA-256; inspect and repair before starting")
+		if err := set.Parse(args[2:]); err != nil {
+			return err
+		}
+		if set.NArg() != 0 || *digest == "" {
+			return errors.New("airlock-host: connector start requires exactly one installation ID and --sha256 EXPECTED")
+		}
+		if err := protocol.ValidateArtifactDigest(*digest); err != nil {
+			return err
+		}
+		client, err := connectorhost.NewLocalControlClient(root)
+		if err != nil {
+			return fmt.Errorf("airlock-host: connector start requires a running daemon; no sustained offline launch is performed: %w", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		return client.Start(ctx, connectorhost.LocalStartRequest{InstallationID: args[1], ExpectedSHA256: *digest})
 	case "rollback", "remove":
 		if len(args) != 2 {
 			return fmt.Errorf("airlock-host: connector %s requires an installation ID", args[0])
@@ -406,7 +432,7 @@ func connectorCommand(root string, args []string, stdout, stderr io.Writer) erro
 		}
 		return statusCommand(root, id, jsonOutput, stdout)
 	default:
-		return errors.New("airlock-host: connector requires install, update, rollback, remove, list, or status")
+		return errors.New("airlock-host: connector requires install, update, start, rollback, remove, list, or status")
 	}
 }
 
@@ -438,11 +464,20 @@ func writeConnectorStatuses(stdout io.Writer, statuses []connectorhost.LocalConn
 		return encoder.Encode(statuses)
 	}
 	writer := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	if _, err := fmt.Fprintln(writer, "ID\tNAME\tVERSION\tREADINESS\tERROR\tROLLBACK\tSHA256"); err != nil {
+	if _, err := fmt.Fprintln(writer, "ID\tNAME\tVERSION\tREADINESS\tERROR\tROLLBACK\tSHA256\tCLEANUP ASSURANCE"); err != nil {
 		return err
 	}
 	for _, status := range statuses {
-		if _, err := fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%t\t%s\n", status.InstallationID, status.DisplayName, status.ArtifactVersion, status.Readiness, status.Error, status.HasRollback, status.ArtifactDigest); err != nil {
+		assurance := "unreported"
+		if status.Activation != nil {
+			assurance = "verified containment; see process evidence in --json"
+			if status.Activation.BestEffortCleanup {
+				assurance = "best-effort; descendants may survive"
+			} else if status.Activation.OldProcess == "unknown" || status.Activation.CandidateProcess == "unknown" {
+				assurance = "process-tree cleanup unconfirmed"
+			}
+		}
+		if _, err := fmt.Fprintf(writer, "%s\t%s\t%s\t%s\t%s\t%t\t%s\t%s\n", status.InstallationID, status.DisplayName, status.ArtifactVersion, status.Readiness, status.Error, status.HasRollback, status.ArtifactDigest, assurance); err != nil {
 			return err
 		}
 	}
@@ -629,7 +664,10 @@ Usage:
 	  airlock-host [--user] unenroll --delete-connectors
   airlock-host [--user] access get
   airlock-host [--user] access set full|manage|updates|none
-  airlock-host [--user] connector <install|update|rollback|remove|list|status>
+  airlock-host [--user] connector <install|update|start|rollback|remove|list|status>
+  airlock-host [--user | --state-dir DIR] connector start ID --sha256 EXPECTED
+    Requires a running daemon. Inspect/repair first; starts only the selected bytes.
+    Check status cleanup assurance: best-effort recovery can leave descendants alive.
   airlock-host version
 
 Standalone mode:

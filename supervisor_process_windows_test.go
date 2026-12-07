@@ -40,11 +40,13 @@ func TestWindowsContainedProcessIsSuspendedUntilJobAssignment(t *testing.T) {
 		_ = command.Wait()
 		t.Fatalf("contained process executed before job assignment: %v", err)
 	}
-	terminate, cleanup, err := containedCommandStarted(command)
+	job, err := startWindowsContainedCommand(command)
 	if err != nil {
 		_ = command.Wait()
 		t.Fatal(err)
 	}
+	terminate := func() error { return windows.TerminateJobObject(job, 1) }
+	cleanup := func() { _ = windows.CloseHandle(job) }
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		if _, err := os.Stat(marker); err == nil {

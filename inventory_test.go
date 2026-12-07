@@ -2,6 +2,8 @@ package connectorhost
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -310,6 +312,55 @@ func TestInventoryAcknowledgementRestartsWithPersistedStorageOrigins(t *testing.
 			})
 			client := connectTestClient(t, server)
 			err = host.flushInventoryMutations(ctx, client)
+			if guardCleanupMethod() == "best-effort" {
+				if !errors.Is(err, ErrRecoveryRequired) {
+					t.Fatalf("inventory acknowledgement automatically restarted best-effort execution: %v", err)
+				}
+				persisted, exists := store.Connector(inventoryID)
+				if !exists || !held(persisted) || !persisted.Activation.Observation.BestEffortCleanup || !slices.Equal(persisted.StorageOrigins, origins) {
+					t.Fatalf("acknowledgement lost origins or best-effort hold: %+v", persisted)
+				}
+				if pid := waitForTestPID(t, pidPath); pid != initialPID {
+					t.Fatalf("best-effort acknowledgement launched PID %d, original %d", pid, initialPID)
+				}
+				waitForStoppedTestProcess(t, initialPID)
+				if err := host.flushInventoryMutations(ctx, client); err != nil {
+					t.Fatalf("acknowledge cleanup hold: %v", err)
+				}
+				if statuses := host.syncRequest().Connectors; len(statuses) != 1 || statuses[0].Readiness != protocol.ReadinessUnhealthy {
+					t.Fatalf("acknowledged hold status = %+v", statuses)
+				}
+				err = host.LocalStart(ctx, LocalStartRequest{InstallationID: inventoryID, ExpectedSHA256: persisted.ActiveDigest})
+				if test.rejected {
+					if err == nil {
+						t.Fatal("intentional restart ignored rejected storage origins")
+					}
+					failed, _ := store.Connector(inventoryID)
+					if !held(failed) {
+						t.Fatal("rejected intentional restart lost its recovery hold")
+					}
+				} else {
+					if err != nil {
+						t.Fatalf("intentional restart: %v", err)
+					}
+					waitForDifferentTestPID(t, pidPath, initialPID)
+					waitForTestOrigins(t, appliedPath, origins)
+					if statuses := host.supervisor.Statuses(); len(statuses) != 1 || statuses[0].Readiness != protocol.ReadinessReady {
+						t.Fatalf("intentional restart status = %+v", statuses)
+					}
+				}
+				if _, err := os.Stat(settingsPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("live settings path was used: %v", err)
+				}
+				if !host.managementMu.TryLock() {
+					t.Fatal("inventory restart left host management serialization locked")
+				}
+				host.managementMu.Unlock()
+				if err := host.Close(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
 			if test.rejected && err == nil {
 				t.Fatal("rejected connector restart did not report an error")
 			}
@@ -454,9 +505,10 @@ func TestRemoteTransitionsReplayCompletionBeforeInventory(t *testing.T) {
 				before.PreviousDigest, before.PreviousFilename = after.ActiveDigest, after.Filename
 				before.PreviousSettings, before.PreviousManifest = after.Settings, &after.Manifest
 			}
-			if err := store.PutRemoteConnector(before); err != nil {
+			if err := store.PutLocalConnector(before); err != nil {
 				t.Fatal(err)
 			}
+			baseline := acknowledgeTestBaseline(t, store, before.InstallationID)
 			artifactServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(body) }))
 			defer artifactServer.Close()
 			jobID, token := uuid.NewString(), uuid.NewString()
@@ -487,7 +539,10 @@ func TestRemoteTransitionsReplayCompletionBeforeInventory(t *testing.T) {
 			t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
 			host := newTestHost(store, artifactServer.Client())
 			host.client = connectTestClient(t, server)
-			input, _ := json.Marshal(protocol.ConnectorArtifactInput{InstallationID: inventoryID, URL: artifactServer.URL, Filename: after.Filename, SHA256: after.ActiveDigest, SizeBytes: int64(len(body))})
+			input, _ := json.Marshal(protocol.ConnectorArtifactInput{InstallationID: inventoryID, URL: artifactServer.URL, Filename: after.Filename, SHA256: after.ActiveDigest, SizeBytes: int64(len(body)), Baseline: &baseline, ExpectedManifest: &after.Manifest})
+			if kind == protocol.HostWorkConnectorRollback {
+				input, _ = json.Marshal(protocol.ConnectorLifecycleInput{InstallationID: inventoryID, Baseline: baseline, ExpectedManifest: after.Manifest})
+			}
 			host.handleManagement(t.Context(), kind, inventoryID, protocol.HostManagementJob{JobID: jobID, AttemptToken: token, Input: input, Deadline: time.Now().Add(time.Minute)})
 			pending := store.PendingInventoryMutations()
 			if len(pending) != 1 || pending[0].ManagementAttempt == nil || pending[0].ManagementAttempt.AttemptToken != token || pending[0].Active.MeasuredDigest != after.ActiveDigest || pending[0].Rollback == nil || pending[0].Rollback.MeasuredDigest != before.ActiveDigest {
@@ -549,6 +604,21 @@ func TestRemoteTransitionsReplayCompletionBeforeInventory(t *testing.T) {
 			if err := host.flushInventoryMutations(t.Context(), host.client); err != nil {
 				t.Fatal(err)
 			}
+			wantMutations := 2
+			if guardCleanupMethod() == "best-effort" {
+				holds := store.PendingInventoryMutations()
+				selected, _ := store.Connector(inventoryID)
+				if !held(selected) || len(holds) != 1 || holds[0].Revision <= pending[0].Revision || holds[0].Activation == nil || !holds[0].Activation.BestEffortCleanup || len(host.syncRequest().Connectors) != 0 {
+					t.Fatalf("restart lost best-effort hold observation: %+v, %+v", selected, holds)
+				}
+				if err := host.flushInventoryMutations(t.Context(), host.client); err != nil {
+					t.Fatalf("acknowledge best-effort hold: %v", err)
+				}
+				if statuses := host.syncRequest().Connectors; len(statuses) != 1 || statuses[0].Readiness != protocol.ReadinessUnhealthy {
+					t.Fatalf("acknowledged best-effort hold = %+v", statuses)
+				}
+				wantMutations = 3
+			}
 			if len(store.PendingInventoryMutations()) != 0 || len(host.syncRequest().Connectors) != 1 {
 				t.Fatal("acknowledged artifact did not become reportable")
 			}
@@ -562,7 +632,7 @@ func TestRemoteTransitionsReplayCompletionBeforeInventory(t *testing.T) {
 			if string(first) != string(second) {
 				t.Fatal("completion replay changed its durable revision")
 			}
-			if len(mutations) != 2 || !inventoryMutationsEqual(mutations[0], mutations[1]) {
+			if len(mutations) != wantMutations || !inventoryMutationsEqual(mutations[0], mutations[1]) {
 				t.Fatalf("inventory replay changed: %+v", mutations)
 			}
 		})
@@ -610,7 +680,16 @@ func TestRemoteTransitionRecoveryPreservesInventoryRevision(t *testing.T) {
 			}
 			after := cloneRecord(before)
 			after.Settings, after.PreviousSettings = before.PreviousSettings, before.Settings
-			if err := store.PutRemoteTransition(after, attempt); err != nil {
+			activationKind := "update"
+			if kind == protocol.HostWorkConnectorRollback {
+				activationKind = "rollback"
+			}
+			after = store.newActivation(after, activationKind, &attempt)
+			after.Activation.Observation.OldProcess = "stopped"
+			if err := store.beginActivation(after); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.settleActivation(after, nil); err != nil {
 				t.Fatal(err)
 			}
 			revision := store.PendingInventoryMutations()[0].Revision
@@ -647,4 +726,42 @@ func TestRemoteTransitionRecoveryPreservesInventoryRevision(t *testing.T) {
 			}
 		})
 	}
+}
+
+func acknowledgeTestBaseline(t *testing.T, store *Store, id string) protocol.InstalledConnectorBaseline {
+	t.Helper()
+	if store.HostID() == "" {
+		if err := store.SetCredentials("https://airlock.example", "test-credential", uuid.NewString()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, mutation := range store.PendingInventoryMutations() {
+		if mutation.InstallationID == id {
+			if _, _, err := store.AcknowledgeInventoryMutation(mutation, protocol.HostConnectorInventoryMutationResponse{InstallationID: id, AcknowledgedRevision: mutation.Revision}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	record, ok := store.Connector(id)
+	if !ok || record.AcknowledgedRevision == 0 {
+		t.Fatal("test baseline has no acknowledged observation")
+	}
+	body, err := json.Marshal(record.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err = protocol.CanonicalJSON(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256(body)
+	baseline := protocol.InstalledConnectorBaseline{Version: 1, HostID: store.HostID(), ResourceID: uuid.NewString(), InstallationID: id, InventoryRevision: record.AcknowledgedRevision, Selected: protocol.ObservedConnectorArtifact{MeasuredDigest: record.ActiveDigest, Manifest: record.Manifest}, ManifestHash: hex.EncodeToString(hash[:]), Kind: record.Manifest.Interface.Kind, ContractID: record.Manifest.Interface.ContractID, Provenance: "airlock", ObservationState: "known", ArtifactSetID: uuid.NewString(), AgentID: uuid.NewString()}
+	if record.Activation != nil {
+		observation := record.Activation.Observation
+		baseline.Activation = &observation
+	}
+	if err := protocol.ValidateInstalledConnectorBaseline(baseline); err != nil {
+		t.Fatal(err)
+	}
+	return baseline
 }

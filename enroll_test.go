@@ -24,8 +24,8 @@ func TestUnenrolledHostStaysAvailableAndEnrollsThroughLocalControl(t *testing.T)
 			if err := json.NewDecoder(request.Body).Decode(&info); err != nil {
 				t.Error(err)
 			}
-			if info.ProtocolVersion != 2 {
-				t.Errorf("host enrollment version = %d, want management V2", info.ProtocolVersion)
+			if info.ProtocolVersion != 3 {
+				t.Errorf("host enrollment version = %d, want management V3", info.ProtocolVersion)
 			}
 			_ = json.NewEncoder(w).Encode(hostDeviceCodeResponse{
 				DeviceSecret:        "device-secret",

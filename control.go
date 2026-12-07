@@ -201,6 +201,12 @@ func (s *LocalControlServer) handler(host *Host) http.Handler {
 				return
 			}
 			writeControlResult(w, struct{}{}, host.Rollback(ctx, input.InstallationID))
+		case request.Method == http.MethodPost && request.URL.Path == "/v1/connectors/start":
+			var input LocalStartRequest
+			if !decodeControlRequest(w, request, &input) {
+				return
+			}
+			writeControlResult(w, struct{}{}, host.LocalStart(ctx, input))
 		case request.Method == http.MethodPost && request.URL.Path == "/v1/connectors/remove":
 			var input LocalConnectorRequest
 			if !decodeControlRequest(w, request, &input) {
@@ -399,6 +405,10 @@ func (c *LocalControlClient) Update(ctx context.Context, request LocalUpdateRequ
 
 func (c *LocalControlClient) Rollback(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodPost, "/v1/connectors/rollback", LocalConnectorRequest{InstallationID: id}, nil)
+}
+
+func (c *LocalControlClient) Start(ctx context.Context, request LocalStartRequest) error {
+	return c.do(ctx, http.MethodPost, "/v1/connectors/start", request, nil)
 }
 
 func (c *LocalControlClient) Remove(ctx context.Context, id string) error {

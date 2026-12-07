@@ -4,8 +4,8 @@ package connectorhost
 
 import (
 	"errors"
-	"os"
 	"os/exec"
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -16,24 +16,27 @@ func configureContainedCommand(command *exec.Cmd) {
 	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP | windows.CREATE_SUSPENDED}
 }
 
-func containedCommandStarted(command *exec.Cmd) (func() error, func(), error) {
+func startWindowsContainedCommand(command *exec.Cmd) (windows.Handle, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		_ = command.Process.Kill()
-		return nil, nil, err
+		return 0, err
 	}
 	cleanup := func() { _ = windows.CloseHandle(job) }
-	fail := func(err error, assigned bool) (func() error, func(), error) {
+	fail := func(err error, assigned bool) (windows.Handle, error) {
 		if assigned {
 			_ = windows.TerminateJobObject(job, 1)
 		} else {
 			_ = command.Process.Kill()
 		}
 		cleanup()
-		return nil, nil, err
+		return 0, err
 	}
 	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	var pin runtime.Pinner
+	pin.Pin(&info)
+	defer pin.Unpin()
 	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
 		return fail(err, false)
 	}
@@ -61,13 +64,7 @@ func containedCommandStarted(command *exec.Cmd) (func() error, func(), error) {
 	if previousSuspendCount != 1 {
 		return fail(errors.New("connectorhost: contained process primary thread had an unexpected suspend count"), true)
 	}
-	terminate := func() error {
-		if command.Process == nil {
-			return os.ErrProcessDone
-		}
-		return windows.TerminateJobObject(job, 1)
-	}
-	return terminate, cleanup, nil
+	return job, nil
 }
 
 func suspendedProcessThreadID(processID uint32) (uint32, error) {

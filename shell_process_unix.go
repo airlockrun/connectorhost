@@ -3,12 +3,13 @@
 package connectorhost
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"syscall"
 )
 
-func configureShellCommand(command *exec.Cmd) {
+func configureShellCommand(command *exec.Cmd) (func() error, func(), error) {
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	command.Cancel = func() error {
 		if command.Process == nil {
@@ -16,19 +17,14 @@ func configureShellCommand(command *exec.Cmd) {
 		}
 		return syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
 	}
+	return func() error { return nil }, func() {}, nil
 }
-
-func shellCommandStarted(*exec.Cmd) (func(), error) { return func() {}, nil }
 
 func terminateInterruptedShell(processID int) error {
 	if processID <= 0 {
 		return nil
 	}
-	err := syscall.Kill(-processID, syscall.SIGKILL)
-	if err == syscall.ESRCH {
-		return nil
-	}
-	return err
+	return errors.Join(ErrProcessCleanupUncertain, errors.New("connectorhost: interrupted shell has no durable process birth identity; no PID was signalled; inspect diagnostics and reboot before retrying native effects"))
 }
 
 func terminateShellHelper(*exec.Cmd) error {

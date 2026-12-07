@@ -1,6 +1,7 @@
 package connectorhost
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -96,6 +97,8 @@ func (s *Store) saveManagementOutcome(outcome managementOutcome) error {
 	if outcome.JobID == "" || outcome.Kind == "" {
 		return errors.New("connectorhost: management outcome identity is required")
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	outcome.Version = managementOutcomeVersion
 	outcome.UpdatedAt = time.Now().UTC()
 	body, err := json.MarshalIndent(outcome, "", "  ")
@@ -110,8 +113,41 @@ func (s *Store) saveManagementOutcome(outcome managementOutcome) error {
 	return atomicWrite(s.managementOutcomePath(outcome.JobID), body, 0o600)
 }
 
-func (s *Store) removeManagementOutcome(jobID string) error {
-	err := os.Remove(s.managementOutcomePath(jobID))
+// removeManagementOutcome removes only the exact acknowledged terminal payload.
+// The state mutex serializes comparison/removal with journal writes, including
+// replacements while an outcome flush waits for a network acknowledgement.
+func (s *Store) removeManagementOutcome(expected managementOutcome) error {
+	if expected.Status == "running" {
+		return errors.New("connectorhost: cannot acknowledge a running management outcome")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, found, err := s.loadManagementOutcome(expected.JobID)
+	if err != nil || !found {
+		return err
+	}
+	// Version and write time are serialization metadata, not terminal content.
+	current.Version, current.UpdatedAt = expected.Version, expected.UpdatedAt
+	currentJSON, err := json.Marshal(current)
+	if err != nil {
+		return err
+	}
+	expectedJSON, err := json.Marshal(expected)
+	if err != nil {
+		return err
+	}
+	currentJSON, err = protocol.CanonicalJSON(currentJSON)
+	if err != nil {
+		return err
+	}
+	expectedJSON, err = protocol.CanonicalJSON(expectedJSON)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(currentJSON, expectedJSON) {
+		return nil
+	}
+	err = os.Remove(s.managementOutcomePath(expected.JobID))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

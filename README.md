@@ -28,6 +28,7 @@ airlock-host [--user | --state-dir DIR] connector status [ID] [--json]
 airlock-host [--user | --state-dir DIR] connector install ./connector [--name NAME] [--settings settings.json] [--sha256 HEX]
 airlock-host [--user | --state-dir DIR] connector update ID ./connector [--settings settings.json] [--sha256 HEX]
 airlock-host [--user | --state-dir DIR] connector rollback ID
+airlock-host [--user | --state-dir DIR] connector start ID --sha256 EXPECTED
 airlock-host [--user | --state-dir DIR] connector remove ID
 airlock-host [--user] service install|start|stop|status|uninstall
 airlock-host [--user] service enroll --airlock https://airlock.example [--mode full|manage|updates|none]
@@ -75,6 +76,13 @@ login user. Shell execution uses an explicit executable and arguments, enforces
 the job deadline, terminates the process tree through a guarded process group or
 Windows Job Object, and bounds aggregate stdout and stderr.
 
+A running remote shell retains its exact job/attempt ownership without holding
+the connector lifecycle lock. It can invoke authenticated local status, update,
+rollback, or removal commands on the same state root. Those commands serialize
+with other local lifecycle work. Interrupted-journal recovery skips only the
+exact live shell attempt; cancellation still targets that shell's process tree.
+Another remote management attempt is rejected while that shell executes.
+
 ## Artifacts
 
 Remote artifact downloads require an exact HTTPS URL and reject redirects.
@@ -84,17 +92,62 @@ copy, hash, manifest inspection, target validation, and activation pipeline.
 When a managed service is running, the CLI streams the artifact over the
 authenticated loopback control channel instead of requiring the service account
 to read the invoking user's source path.
-The host starts the candidate with its settings and requires a matching
-readiness handshake before persisting it. Updates retain the prior binary,
-manifest, settings, and storage origins as an A/B rollback slot. A failed
-candidate restores and restarts the prior slot.
+The host durably selects the candidate and records a recovery hold before stopping
+the prior process or launching the candidate. A matching readiness handshake and
+durable successful settlement release that hold. Failure or interruption retains
+the selected candidate, prior binary/manifest/settings/origins, diagnostic evidence
+and a recovery hold. No executable is launched as compensation. Selected does not
+mean running or ready; external effects are not rolled back.
 
-Windows starts connector and manifest processes suspended, assigns them to a
-kill-on-close Job Object, and resumes the sole primary thread only after the
-assignment succeeds. Cross-compilation verifies this Windows integration, but
+Inspect `connector status ID --json`, repair the environment, then deliberately
+invoke `connector start ID --sha256 EXPECTED` to retry the selected bytes with
+their persisted settings, or install a repaired build. Start requires the running
+daemon and the recorded cleanup assurance. Verified cleanup is preferred. Where
+verified platform containment is unavailable, an exact best-effort attempt receipt
+permits intentional recovery with possible surviving descendants; it is not
+stopped-tree proof. Daemon/service restart does not
+clear a hold.
+Explicit rollback selects the retained previous slot through the same activation
+state machine; failure holds rather than restarting its source. Retained V1 bytes
+cannot execute under the V2 host.
+
+A failed manifest inspection can retain staged bytes and bounded digest/error
+evidence without an installed manifest. Explicit `connector remove ID` releases
+that known inspection evidence only after verified cleanup or a kernel reboot.
+Automatic staging cleanup preserves bytes while inspection termination is uncertain.
+Successful best-effort inspection also retains the exact staged executable path;
+selection copies those bytes into the artifact slot instead of unlinking evidence.
+Text status reports cleanup assurance; JSON status includes process evidence and
+the `bestEffortCleanup` qualifier. Inspection failures report fallback uncertainty.
+
+Linux native execution requires procfs. With usable pidfd/subreaper support, a same-binary
+execution guard uses a child subreaper and pidfds to reap the complete descendant
+tree, including escaped sessions, before recording a stopped witness. No cgroup
+delegation, extra service or new privilege is required. A missing witness or lost
+guard remains uncertain; an empty supervisor map or numeric PID is not cleanup
+proof. Schema-4 migration checkpoints uncontained installations against the current
+kernel boot and holds them until a subsequent host reboot and explicit recovery.
+Darwin and Linux without usable pidfd/subreaper containment use labelled best-effort
+process-group cleanup. The direct root remains unreaped until signalling ends, so
+PID/group reuse cannot redirect the signal. Detached descendants may survive.
+Only intentional recovery may accept an exact completed attempt receipt; automatic
+replacement still requires verified cleanup or a kernel reboot. Missing, foreign,
+unfinished and failed receipts remain uncertain. A stronger new guard does not
+erase an earlier residual-descendant qualifier. Darwin cross-builds do not establish
+native runtime verification.
+
+With Job Objects available, the Windows guard starts connector and manifest processes suspended, assigns them
+to a kill-on-close Job Object, and resumes the sole primary thread only after the
+assignment succeeds. Zero-active-process accounting precedes its stopped witness.
+Cross-compilation verifies the Windows build, but
 Job Object assignment and suspended-thread resumption can only be exercised by
 tests running on native Windows; builds without a native Windows test run retain
 that runtime-verification limitation.
+
+When Job Object creation is unavailable, best-effort cleanup terminates only the
+original root process handle. Descendants may survive; its exact attempt receipt
+permits intentional recovery without claiming descendant termination. Each guard's
+cleanup method is fixed by its durable execution record, not switched during cleanup.
 
 The artifact input has no server signature field. Size and SHA-256 are the
 mandatory verification boundary until the control-plane contract supplies a
@@ -114,8 +167,8 @@ each delivery consumes that demand. Airlock bounds active connector claims to 32
 per host in the database, and serializes management work per host. A ten-second
 heartbeat renews explicit attempt-token pairs independently of the twenty-second
 inventory sync. Dispatch does not trigger an inventory sync. Inventory mutation
-acknowledgements persist authorized storage origins and restart the connector
-from persisted configuration.
+acknowledgements persist authorized storage origins; recovery holds inhibit every
+automatic launch path, including configuration refresh.
 
 Child stdout writes a durable `outbox/` queue bounded to 512 entries and 64 MiB,
 with capacity reserved for terminal outcomes. Network delivery runs separately.
@@ -130,9 +183,16 @@ Local persistence failures stop the host instead of losing
 outcomes silently. Management outcomes and inventory revisions have their own
 durable journals.
 
-Remote updates and rollbacks atomically enqueue their complete active/rollback
-inventory with the job-attempt fence. The successful management journal records
-that revision. Completion acknowledgement precedes inventory delivery, and the
+Management protocol 3 is required independently of WSS `airlock.host.v2` and child
+V2. Deploy matching SDK/server/host builds, drain outstanding effects, preserve the
+state root, and obtain fresh acknowledged per-installation inventory before remote
+update/adoption. Schema 4 cannot be opened by an older host. Package downgrade is
+not recovery; preserve/restore state only through an operator-reviewed procedure.
+
+Remote lifecycle settlement atomically records its exact success or failure receipt
+and complete active/rollback inventory with the job-attempt fence. The management
+delivery journal mirrors that immutable receipt and revision. Completion
+acknowledgement precedes inventory delivery, and the
 new artifact enters compact sync only after inventory acknowledgement. Both
 acknowledgements can be retried after reconnect or process restart without
 reapplying the lifecycle operation.
@@ -230,11 +290,11 @@ Enroll a new persistent volume before starting the long-running container:
 docker volume create airlock-host-state
 docker run --rm -it \
   --mount source=airlock-host-state,target=/var/lib/airlock-host \
-  ghcr.io/airlockrun/connectorhost:v0.2.0 \
+  ghcr.io/airlockrun/connectorhost:v0.3.0 \
   enroll --airlock https://airlock.example --mode none
 docker run -d --name airlock-host --restart unless-stopped \
   --mount source=airlock-host-state,target=/var/lib/airlock-host \
-  ghcr.io/airlockrun/connectorhost:v0.2.0
+  ghcr.io/airlockrun/connectorhost:v0.3.0
 ```
 
 The image contains a POSIX shell for authorized `full`-mode shell work. Bind
