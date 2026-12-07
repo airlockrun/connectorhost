@@ -1,8 +1,7 @@
 name: Reviewed recovery native validation
 
 on:
-  push:
-    branches: [validation/native-recovery-fixes]
+  workflow_dispatch:
 
 permissions:
   contents: read
