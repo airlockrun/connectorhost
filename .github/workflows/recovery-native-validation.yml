@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: 36dd1702d5f573a68e38ec5c2d8a25910d8bf8ea
+          ref: c7064850ae24d3cdc600322de0555b1c69867f6c
           path: connectorhost
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -66,7 +66,7 @@ jobs:
         working-directory: connectorhost
         run: |
           set -euo pipefail
-          go test -json -count=50 -timeout=10m -run '^(TestDigestPinnedStartRequiresIntentAndRetainsSettingsAcrossRestart|TestDarwinGuardSettlesExitedRootWithoutLiveGroupMembers)$' . | tee ../evidence/darwin-recovery-repeated.json
+          go test -json -count=50 -timeout=10m -run '^(TestDigestPinnedStartRequiresIntentAndRetainsSettingsAcrossRestart|TestDarwinGuardSettlesExitedRootWithoutLiveGroupMembers|TestDarwinGuardCancellationCanOverlapRootExit)$' . | tee ../evidence/darwin-recovery-repeated.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
