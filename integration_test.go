@@ -340,7 +340,7 @@ func TestArtifactStagingAndChildSupervision(t *testing.T) {
 	}
 	defer store.Close()
 	installer := NewArtifactInstaller(store, server.Client())
-	record, err := installer.Stage(context.Background(), protocol.ConnectorArtifactInput{InstallationID: "helper-1", URL: server.URL + "/connector", Filename: filename, SHA256: hex.EncodeToString(digest[:]), SizeBytes: int64(len(body))}, json.RawMessage(`{}`))
+	record, err := installer.Stage(context.Background(), protocol.ConnectorArtifactInput{InstallationID: inventoryID, URL: server.URL + "/connector", Filename: filename, SHA256: hex.EncodeToString(digest[:]), SizeBytes: int64(len(body))}, json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}

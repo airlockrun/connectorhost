@@ -128,7 +128,7 @@ func TestSupervisorChildProtocolIsIndependentOfManagement(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer store.Close()
-			record := stageSupervisorTestConnector(t, store, "version-fixture", json.RawMessage(`{}`))
+			record := stageSupervisorTestConnector(t, store, uuid.NewString(), json.RawMessage(`{}`))
 			if err := store.PutConnector(record); err != nil {
 				t.Fatal(err)
 			}
@@ -266,7 +266,7 @@ func TestChildInitializationWriteHonorsDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	record := stageSupervisorTestConnector(t, store, "blocked-initialize", json.RawMessage(`"`+strings.Repeat("x", 900<<10)+`"`))
+	record := stageSupervisorTestConnector(t, store, uuid.NewString(), json.RawMessage(`"`+strings.Repeat("x", 900<<10)+`"`))
 	if err := store.PutConnector(record); err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +275,7 @@ func TestChildInitializationWriteHonorsDeadline(t *testing.T) {
 	supervisor := NewSupervisor(store, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	started := time.Now()
-	err = supervisor.Activate(ctx, store.newActivation(record, "install", nil))
+	_, err = supervisor.launch(ctx, record, true)
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("start error = %v", err)
@@ -291,7 +291,7 @@ func TestChildCancellationWritesHonorShutdownDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	record := stageSupervisorTestConnector(t, store, "blocked-cancel", json.RawMessage(`{}`))
+	record := stageSupervisorTestConnector(t, store, uuid.NewString(), json.RawMessage(`{}`))
 	if err := store.PutConnector(record); err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +362,7 @@ func TestConnectorDescendantsTerminateWithChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	record := stageSupervisorTestConnector(t, store, "descendant", json.RawMessage(`{}`))
+	record := stageSupervisorTestConnector(t, store, uuid.NewString(), json.RawMessage(`{}`))
 	if err := store.PutConnector(record); err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +409,7 @@ func TestParentExitCleansDescendantBeforeDrainingBufferedCompletion(t *testing.T
 		t.Fatal(err)
 	}
 	defer store.Close()
-	record := stageSupervisorTestConnector(t, store, "parent-exit", json.RawMessage(`{}`))
+	record := stageSupervisorTestConnector(t, store, uuid.NewString(), json.RawMessage(`{}`))
 	if err := store.PutConnector(record); err != nil {
 		t.Fatal(err)
 	}
