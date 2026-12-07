@@ -58,6 +58,7 @@ type ConnectorRecord struct {
 }
 
 type persistedState struct {
+	UncontainedBootID         string                                                    `json:"uncontainedBootId,omitempty"`
 	Version                   int                                                       `json:"version"`
 	HostID                    string                                                    `json:"hostId,omitempty"`
 	AirlockURL                string                                                    `json:"airlockUrl,omitempty"`

@@ -306,11 +306,18 @@ func (s *Store) migrateActivationState() error {
 		return err
 	}
 	for _, outcome := range outcomes {
-		if outcome.Status != "running" || outcome.Kind == protocol.HostWorkShell {
+		if outcome.Status != "running" {
+			continue
+		}
+		if outcome.Kind == protocol.HostWorkShell {
+			if outcome.ProcessID > 0 {
+				s.state.UncontainedBootID = boot
+			}
 			continue
 		}
 		record := s.state.Connectors[outcome.ConnectorID]
 		if record == nil {
+			s.state.UncontainedBootID = boot
 			continue
 		}
 		copy := s.newActivation(*record, "migration", nil)

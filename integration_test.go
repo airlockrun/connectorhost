@@ -50,6 +50,8 @@ func TestMain(main *testing.M) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			switch os.Args[4] {
+			case "start":
+				err = client.Start(ctx, LocalStartRequest{InstallationID: os.Args[3], ExpectedSHA256: os.Args[5]})
 			case "status":
 				_, err = client.Statuses(ctx, os.Args[3])
 			case "update":

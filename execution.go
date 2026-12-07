@@ -76,6 +76,9 @@ func (s *Store) prepareExecution(command *exec.Cmd, id, purpose string, intentio
 	record := ExecutionRecord{ID: operation, InstallationID: id, Purpose: purpose, BootID: boot, Executable: command.Path, Arguments: append([]string(nil), command.Args[1:]...), Directory: command.Dir, CleanupMethod: guardCleanupMethod()}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.state.UncontainedBootID == boot {
+		return nil, errors.Join(ErrProcessCleanupUncertain, errors.New("connectorhost: uncontained upgrade execution has no installation identity; reboot after the persisted state-root checkpoint before native recovery"))
+	}
 	key := executionKey(id, purpose)
 	if current := s.state.Connectors[id]; current != nil {
 		if err := verifyUncontainedCleanup(*current, boot); err != nil {
@@ -271,6 +274,10 @@ func (s *Store) verifyInstallationCleanupPolicy(ctx context.Context, id string, 
 		return err
 	}
 	s.mu.RLock()
+	if s.state.UncontainedBootID == boot {
+		s.mu.RUnlock()
+		return errors.Join(ErrProcessCleanupUncertain, errors.New("connectorhost: state-root upgrade cleanup requires a reboot after its persisted checkpoint"))
+	}
 	if current := s.state.Connectors[id]; current != nil {
 		if err := verifyUncontainedCleanup(*current, boot); err != nil {
 			s.mu.RUnlock()
@@ -304,6 +311,9 @@ func (s *Store) removeExecutionEvidence(state *persistedState, id string) ([]str
 	boot, err := guardBootID()
 	if err != nil {
 		return nil, err
+	}
+	if state.UncontainedBootID == boot {
+		return nil, errors.Join(ErrProcessCleanupUncertain, errors.New("connectorhost: uncontained upgrade execution requires a reboot after its state-root checkpoint"))
 	}
 	if current := state.Connectors[id]; current != nil {
 		if err := verifyUncontainedCleanup(*current, boot); err != nil {

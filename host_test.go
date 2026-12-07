@@ -439,7 +439,7 @@ func TestManagementStartedEventFailureRetainsTerminalOutcome(t *testing.T) {
 }
 
 func TestManagementShellInvokesLocalLifecycle(t *testing.T) {
-	for _, operation := range []string{"status", "update", "rollback"} {
+	for _, operation := range []string{"status", "update", "rollback", "start"} {
 		for _, cancelShell := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/cancel=%t", operation, cancelShell), func(t *testing.T) {
 				t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
@@ -486,7 +486,12 @@ func TestManagementShellInvokesLocalLifecycle(t *testing.T) {
 				host.client = connectTestClient(t, server)
 				defer host.client.Close()
 				gate := filepath.Join(t.TempDir(), "nested-shell")
-				input, err := json.Marshal(protocol.ShellInput{Command: executable, Arguments: []string{"__airlock_test_control", store.Root(), inventoryID, operation, executable, gate}})
+				argument := executable
+				if operation == "start" {
+					selected, _ := store.Connector(inventoryID)
+					argument = selected.ActiveDigest
+				}
+				input, err := json.Marshal(protocol.ShellInput{Command: executable, Arguments: []string{"__airlock_test_control", store.Root(), inventoryID, operation, argument, gate}})
 				if err != nil {
 					t.Fatal(err)
 				}
