@@ -33,6 +33,11 @@ type LocalConnectorRequest struct {
 	InstallationID string `json:"installationId"`
 }
 
+type LocalStartRequest struct {
+	InstallationID string `json:"installationId"`
+	ExpectedSHA256 string `json:"expectedSha256"`
+}
+
 type LocalAccessRequest struct {
 	Mode AccessMode `json:"mode"`
 }
@@ -61,15 +66,18 @@ type LocalInstallResponse struct {
 }
 
 type LocalConnectorStatus struct {
-	InstallationID  string                           `json:"installationId"`
-	DisplayName     string                           `json:"displayName"`
-	ArtifactDigest  string                           `json:"artifactDigest"`
-	ArtifactVersion string                           `json:"artifactVersion"`
-	Readiness       protocol.Readiness               `json:"readiness"`
-	Error           string                           `json:"error,omitempty"`
-	HasRollback     bool                             `json:"hasRollback"`
-	InstalledAt     time.Time                        `json:"installedAt"`
-	Manifest        protocol.HostedConnectorManifest `json:"manifest"`
+	Activation           *protocol.ActivationObservation  `json:"activation,omitempty"`
+	AcknowledgedRevision uint64                           `json:"acknowledgedRevision,omitempty"`
+	DiagnosticLog        string                           `json:"diagnosticLog,omitempty"`
+	InstallationID       string                           `json:"installationId"`
+	DisplayName          string                           `json:"displayName"`
+	ArtifactDigest       string                           `json:"artifactDigest"`
+	ArtifactVersion      string                           `json:"artifactVersion"`
+	Readiness            protocol.Readiness               `json:"readiness"`
+	Error                string                           `json:"error,omitempty"`
+	HasRollback          bool                             `json:"hasRollback"`
+	InstalledAt          time.Time                        `json:"installedAt"`
+	Manifest             protocol.HostedConnectorManifest `json:"manifest"`
 }
 
 func (h *Host) LocalEnroll(ctx context.Context, baseURL string, mode AccessMode, prompt func(EnrollmentPrompt) error) error {
@@ -147,6 +155,26 @@ func (h *Host) LocalUpdate(ctx context.Context, request LocalUpdateRequest) erro
 	return err
 }
 
+// LocalStart intentionally retries only the selected executable and its settings.
+func (h *Host) LocalStart(ctx context.Context, request LocalStartRequest) error {
+	if err := validateInventoryInstallationID(request.InstallationID); err != nil {
+		return err
+	}
+	if err := validateExpectedDigest(request.ExpectedSHA256, false); err != nil {
+		return err
+	}
+	h.managementMu.Lock()
+	defer h.managementMu.Unlock()
+	record, exists := h.store.Connector(request.InstallationID)
+	if !exists {
+		return fmt.Errorf("connectorhost: connector %q is not installed", request.InstallationID)
+	}
+	if record.ActiveDigest != request.ExpectedSHA256 {
+		return errors.New("connectorhost: selected digest changed; inspect the installation before starting it")
+	}
+	return h.activate(ctx, record, "start", nil)
+}
+
 func (h *Host) LocalStatuses(id string) ([]LocalConnectorStatus, error) {
 	h.managementMu.Lock()
 	defer h.managementMu.Unlock()
@@ -170,16 +198,21 @@ func (h *Host) LocalStatuses(id string) ([]LocalConnectorStatus, error) {
 			name = record.Manifest.Interface.Name
 		}
 		result = append(result, LocalConnectorStatus{
-			InstallationID:  record.InstallationID,
-			DisplayName:     name,
-			ArtifactDigest:  record.ActiveDigest,
-			ArtifactVersion: record.Manifest.Interface.ArtifactVersion,
-			Readiness:       status.Readiness,
-			Error:           status.Error,
-			HasRollback:     record.PreviousDigest != "",
-			InstalledAt:     record.InstalledAt,
-			Manifest:        protocol.SummarizeManifest(record.Manifest),
+			Activation:           status.Activation,
+			AcknowledgedRevision: record.AcknowledgedRevision,
+			InstallationID:       record.InstallationID,
+			DisplayName:          name,
+			ArtifactDigest:       record.ActiveDigest,
+			ArtifactVersion:      record.Manifest.Interface.ArtifactVersion,
+			Readiness:            status.Readiness,
+			Error:                status.Error,
+			HasRollback:          record.PreviousDigest != "",
+			InstalledAt:          record.InstalledAt,
+			Manifest:             protocol.SummarizeManifest(record.Manifest),
 		})
+		if record.Activation != nil {
+			result[len(result)-1].DiagnosticLog = record.Activation.Log
+		}
 	}
 	if id != "" && len(result) == 0 {
 		return nil, fmt.Errorf("connectorhost: connector %q is not installed", id)

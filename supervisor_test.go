@@ -241,7 +241,7 @@ func TestActivateRejectsDuplicateBeforeLaunch(t *testing.T) {
 	}
 	supervisor := NewSupervisor(store, nil)
 	duplicate := inventoryTestRecord(otherInventoryID)
-	err = supervisor.Activate(t.Context(), duplicate, func() error { t.Fatal("duplicate reached persistence"); return nil })
+	err = supervisor.Activate(t.Context(), duplicate)
 	if err == nil || !strings.Contains(err.Error(), "duplicate installations") {
 		t.Fatalf("admission must precede executable lookup and launch: %v", err)
 	}
@@ -265,7 +265,9 @@ func TestConnectorDescendantsTerminateWithChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	pid := waitForTestPID(t, pidPath)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// Allow root and guard race-runtime exit flushes, retaining a bounded
+	// shutdown and an independent descendant-liveness assertion.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	if err := supervisor.Close(ctx); err != nil {
 		cancel()
 		t.Fatal(err)

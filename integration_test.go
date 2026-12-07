@@ -21,6 +21,12 @@ import (
 )
 
 func TestMain(main *testing.M) {
+	if len(os.Args) == 3 && os.Args[1] == "__airlock_guard" {
+		os.Exit(RunExecutionGuard(os.Args[2], os.Stdin, os.Stdout, os.Stderr))
+	}
+	if handled, code := runExecutionTestHelper(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	if os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_DESCENDANT") == "1" {
 		for {
 			time.Sleep(time.Hour)
@@ -112,7 +118,7 @@ func TestMain(main *testing.M) {
 	os.Exit(main.Run())
 }
 
-func TestInterruptedUpdateRestoresPreviousConnector(t *testing.T) {
+func TestInterruptedUpdateRetainsSelectedCandidateWithoutLaunching(t *testing.T) {
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -129,7 +135,7 @@ func TestInterruptedUpdateRestoresPreviousConnector(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	old, err := NewArtifactInstaller(store, server.Client()).Stage(context.Background(), protocol.ConnectorArtifactInput{InstallationID: "helper-1", URL: server.URL + "/connector", Filename: "helper", SHA256: hex.EncodeToString(digest[:]), SizeBytes: int64(len(body))}, json.RawMessage(`{}`))
+	old, err := NewArtifactInstaller(store, server.Client()).Stage(context.Background(), protocol.ConnectorArtifactInput{InstallationID: inventoryID, URL: server.URL + "/connector", Filename: "helper", SHA256: hex.EncodeToString(digest[:]), SizeBytes: int64(len(body))}, json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,8 +164,11 @@ func TestInterruptedUpdateRestoresPreviousConnector(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored, exists := store.Connector(old.InstallationID)
-	if !exists || restored.ActiveDigest != old.ActiveDigest {
-		t.Fatalf("restored connector = %+v, exists = %t", restored, exists)
+	if !exists || restored.ActiveDigest != candidate.ActiveDigest || !held(restored) || restored.PreviousDigest != old.ActiveDigest {
+		t.Fatalf("retained connector = %+v, exists = %t", restored, exists)
+	}
+	if len(store.state.Executions) != 1 {
+		t.Fatal("recovery launched native code instead of preserving the inspection-only execution evidence")
 	}
 	outcome, found, err := store.loadManagementOutcome("job-update")
 	if err != nil || !found || outcome.Status != "error" {

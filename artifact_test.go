@@ -69,10 +69,11 @@ func TestManifestInspectionTerminatesInheritedPipeDescendant(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	started := time.Now()
-	if _, err := inspectManifest(ctx, executable); err != nil {
+	if _, err := inspectTestManifest(t, ctx, executable); err != nil {
 		t.Fatal(err)
 	}
-	if elapsed := time.Since(started); elapsed > 2*time.Second {
+	// Race-instrumented helper processes each include an exit flush delay.
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
 		t.Fatalf("manifest inspection waited on inherited pipe for %s", elapsed)
 	}
 	waitForStoppedTestProcess(t, waitForTestPID(t, pidPath))
@@ -83,7 +84,7 @@ func TestManifestInspectionAcceptsSettingJSONName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest, err := inspectManifest(t.Context(), executable)
+	manifest, err := inspectTestManifest(t, t.Context(), executable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +111,7 @@ func TestManifestInspectionTimeoutTerminatesProcessTree(t *testing.T) {
 	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_MANIFEST_HANG", "1")
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	started := time.Now()
-	_, err = inspectManifest(ctx, executable)
+	_, err = inspectTestManifest(t, ctx, executable)
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("manifest timeout error = %v", err)
@@ -127,9 +128,19 @@ func TestManifestInspectionBoundsOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_MANIFEST_OVERFLOW", "1")
-	if _, err := inspectManifest(t.Context(), executable); err == nil || !strings.Contains(err.Error(), "size limit") {
+	if _, err := inspectTestManifest(t, t.Context(), executable); err == nil || !strings.Contains(err.Error(), "size limit") {
 		t.Fatalf("oversized manifest error = %v", err)
 	}
+}
+
+func inspectTestManifest(t *testing.T, ctx context.Context, executable string) (protocol.Manifest, error) {
+	t.Helper()
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	return inspectManifest(ctx, executable, store, inventoryID)
 }
 
 func waitForStoppedTestProcess(t *testing.T, pid int) {

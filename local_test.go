@@ -1,6 +1,7 @@
 package connectorhost
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -77,7 +78,7 @@ func TestLocalInstallRejectsDigestMismatch(t *testing.T) {
 	}
 }
 
-func TestCandidateReadinessPrecedesPersistence(t *testing.T) {
+func TestFailedCandidateRemainsDurablySelectedAndHeld(t *testing.T) {
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -101,8 +102,71 @@ func TestCandidateReadinessPrecedesPersistence(t *testing.T) {
 	if err == nil {
 		t.Fatal("unhealthy candidate installed")
 	}
-	if connectors := store.Connectors(); len(connectors) != 0 {
-		t.Fatalf("candidate persisted before readiness: %+v", connectors)
+	if connectors := store.Connectors(); len(connectors) != 1 || !held(connectors[0]) || connectors[0].ActiveDigest != hex.EncodeToString(digest[:]) || connectors[0].Activation.Observation.CandidateProcess != "stopped" {
+		t.Fatalf("failed candidate not retained with verified cleanup and a recovery hold: %+v", connectors)
+	}
+}
+
+func TestDigestPinnedStartRequiresIntentAndRetainsSettingsAcrossRestart(t *testing.T) {
+	root := t.TempDir()
+	store, err := OpenStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
+	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_READINESS", "fail")
+	record := stageSupervisorTestConnector(t, store, inventoryID, json.RawMessage(`{"retained":"private-setting"}`))
+	host := newTestHost(store, nil)
+	if err := host.activate(t.Context(), record, "install", nil); err == nil {
+		t.Fatal("fixture did not fail readiness")
+	}
+	failed, ok := store.Connector(inventoryID)
+	if !ok || !held(failed) {
+		t.Fatal("failed selected candidate lacks durable hold")
+	}
+	executionID := store.state.Executions[executionKey(inventoryID, "runtime")].ID
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	host = newTestHost(store, nil)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := host.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := host.supervisor.StartAll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if store.state.Executions[executionKey(inventoryID, "runtime")].ID != executionID {
+		t.Fatal("daemon restart automatically retried held executable")
+	}
+	wrong := strings.Repeat("f", 64)
+	if wrong == failed.ActiveDigest {
+		wrong = strings.Repeat("e", 64)
+	}
+	if err := host.LocalStart(t.Context(), LocalStartRequest{InstallationID: inventoryID, ExpectedSHA256: wrong}); err == nil {
+		t.Fatal("digest mismatch authorized a start")
+	}
+	if store.state.Executions[executionKey(inventoryID, "runtime")].ID != executionID {
+		t.Fatal("digest mismatch ran native code")
+	}
+	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_READINESS", "")
+	if err := host.LocalStart(t.Context(), LocalStartRequest{InstallationID: inventoryID, ExpectedSHA256: failed.ActiveDigest}); err != nil {
+		t.Fatal(err)
+	}
+	started, ok := store.Connector(inventoryID)
+	if !ok || held(started) || started.Activation.Observation.Kind != "start" || started.Activation.Observation.Phase != "succeeded" || !bytes.Equal(started.Settings, failed.Settings) {
+		t.Fatalf("intentional start changed settings or failed to settle: %+v", started)
+	}
+	if store.state.Executions[executionKey(inventoryID, "runtime")].ID == executionID {
+		t.Fatal("intentional start did not create a new owned execution")
 	}
 }
 

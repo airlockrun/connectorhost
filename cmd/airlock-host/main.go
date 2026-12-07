@@ -22,6 +22,9 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "__airlock_guard" {
+		os.Exit(connectorhost.RunExecutionGuard(os.Args[2], os.Stdin, os.Stdout, os.Stderr))
+	}
 	handled, err := runNativeService(os.Args[1:])
 	if handled {
 		if err != nil {
@@ -301,7 +304,7 @@ func accessCommand(root string, args []string, stdout io.Writer) error {
 
 func connectorCommand(root string, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("airlock-host: connector requires install, update, rollback, remove, list, or status")
+		return errors.New("airlock-host: connector requires install, update, start, rollback, remove, list, or status")
 	}
 	switch args[0] {
 	case "install":
@@ -377,6 +380,29 @@ func connectorCommand(root string, args []string, stdout, stderr io.Writer) erro
 			func(ctx context.Context, host *connectorhost.Host, _ *connectorhost.Store) error {
 				return host.LocalUpdate(ctx, request)
 			})
+	case "start":
+		if len(args) < 2 {
+			return errors.New("airlock-host: connector start requires an installation ID and --sha256 EXPECTED")
+		}
+		set := flag.NewFlagSet("connector start", flag.ContinueOnError)
+		set.SetOutput(stderr)
+		digest := set.String("sha256", "", "required exact selected lowercase SHA-256; inspect and repair before starting")
+		if err := set.Parse(args[2:]); err != nil {
+			return err
+		}
+		if set.NArg() != 0 || *digest == "" {
+			return errors.New("airlock-host: connector start requires exactly one installation ID and --sha256 EXPECTED")
+		}
+		if err := protocol.ValidateArtifactDigest(*digest); err != nil {
+			return err
+		}
+		client, err := connectorhost.NewLocalControlClient(root)
+		if err != nil {
+			return fmt.Errorf("airlock-host: connector start requires a running daemon; no sustained offline launch is performed: %w", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		return client.Start(ctx, connectorhost.LocalStartRequest{InstallationID: args[1], ExpectedSHA256: *digest})
 	case "rollback", "remove":
 		if len(args) != 2 {
 			return fmt.Errorf("airlock-host: connector %s requires an installation ID", args[0])
@@ -406,7 +432,7 @@ func connectorCommand(root string, args []string, stdout, stderr io.Writer) erro
 		}
 		return statusCommand(root, id, jsonOutput, stdout)
 	default:
-		return errors.New("airlock-host: connector requires install, update, rollback, remove, list, or status")
+		return errors.New("airlock-host: connector requires install, update, start, rollback, remove, list, or status")
 	}
 }
 
@@ -629,7 +655,9 @@ Usage:
 	  airlock-host [--user] unenroll --delete-connectors
   airlock-host [--user] access get
   airlock-host [--user] access set full|manage|updates|none
-  airlock-host [--user] connector <install|update|rollback|remove|list|status>
+  airlock-host [--user] connector <install|update|start|rollback|remove|list|status>
+  airlock-host [--user | --state-dir DIR] connector start ID --sha256 EXPECTED
+    Requires a running daemon. Inspect/repair first; starts only the selected bytes.
   airlock-host version
 
 Standalone mode:

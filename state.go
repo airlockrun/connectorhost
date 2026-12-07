@@ -20,7 +20,7 @@ import (
 	"github.com/airlockrun/agentsdk/connector/protocol"
 )
 
-const stateVersion = 3
+const stateVersion = 4
 
 const resetMarkerName = ".resetting"
 
@@ -37,6 +37,10 @@ var ErrStateLocked = errors.New("connectorhost: state directory is locked")
 var installationIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 type ConnectorRecord struct {
+	ObservationPending     bool               `json:"observationPending,omitempty"`
+	UncontainedBootID      string             `json:"uncontainedBootId,omitempty"`
+	Activation             *ActivationRecord  `json:"activation,omitempty"`
+	AcknowledgedRevision   uint64             `json:"acknowledgedRevision,omitempty"`
 	InstallationID         string             `json:"installationId"`
 	DisplayName            string             `json:"displayName,omitempty"`
 	ActiveDigest           string             `json:"activeDigest"`
@@ -62,6 +66,9 @@ type persistedState struct {
 	MutationRevision          uint64                                                    `json:"mutationRevision,omitempty"`
 	Connectors                map[string]*ConnectorRecord                               `json:"connectors"`
 	PendingInventoryMutations map[string]protocol.HostConnectorInventoryMutationRequest `json:"pendingInventoryMutations,omitempty"`
+	Inspections               map[string]ArtifactInspection                             `json:"inspections,omitempty"`
+	Executions                map[string]ExecutionRecord                                `json:"executions,omitempty"`
+	ActivationReceipts        map[string]managementOutcome                              `json:"activationReceipts,omitempty"`
 }
 
 type Store struct {
@@ -389,7 +396,13 @@ func (s *Store) load() error {
 		if s.state.AccessMode == "update_only" {
 			s.state.AccessMode = AccessUpdates
 		}
-		s.state.Version = stateVersion
+		s.state.Version = 3
+		migrated = true
+	}
+	if s.state.Version == 3 {
+		if err := s.migrateActivationState(); err != nil {
+			return err
+		}
 		migrated = true
 	}
 	if s.state.Version != stateVersion || s.state.Connectors == nil {
@@ -404,12 +417,37 @@ func (s *Store) load() error {
 	if _, err := ParseAccessMode(string(s.state.AccessMode)); err != nil {
 		return err
 	}
+	if len(s.state.Executions) > 2*protocol.MaxHostedConnectors {
+		return errors.New("connectorhost: native execution evidence limit exceeded")
+	}
+	for key, execution := range s.state.Executions {
+		if key != executionKey(execution.InstallationID, execution.Purpose) {
+			return errors.New("connectorhost: native execution evidence key mismatch")
+		}
+		if err := validateExecutionRecord(execution); err != nil {
+			return err
+		}
+	}
+	if len(s.state.ActivationReceipts) > protocol.MaxHostedConnectors {
+		return errors.New("connectorhost: retained activation receipt limit exceeded")
+	}
+	for key, receipt := range s.state.ActivationReceipts {
+		if key != receipt.JobID || receipt.JobID == "" || receipt.AttemptToken == "" || receipt.InventoryRevision == 0 || receipt.ConnectorBefore != nil || receipt.ConnectorExisted || (receipt.Kind != protocol.HostWorkConnectorInstall && receipt.Kind != protocol.HostWorkConnectorUpdate && receipt.Kind != protocol.HostWorkConnectorRollback) || (receipt.Status != "success" && receipt.Status != "error" && receipt.Status != "canceled" && receipt.Status != "timeout") || len(receipt.Error) > protocol.MaxHostedStatusErrorBytes {
+			return errors.New("connectorhost: invalid retained activation receipt")
+		}
+	}
 	for id, record := range s.state.Connectors {
 		if record == nil || id != record.InstallationID {
 			return errors.New("connectorhost: connector state key does not match its installation ID")
 		}
 		if err := validateConnectorRecord(*record); err != nil {
 			return err
+		}
+		if record.ObservationPending {
+			pending, exists := s.state.PendingInventoryMutations[id]
+			if !held(*record) || !exists || pending.Kind != protocol.HostConnectorMutationUpsert {
+				return errors.New("connectorhost: deferred cleanup observation requires an exact pending upsert and a hold")
+			}
 		}
 	}
 	for id, mutation := range s.state.PendingInventoryMutations {
@@ -427,6 +465,15 @@ func (s *Store) load() error {
 		if exists {
 			expected = inventoryUpsertMutation(*s.state.Connectors[id], mutation.Revision)
 			expected.ManagementAttempt = mutation.ManagementAttempt
+			if s.state.Connectors[id].ObservationPending {
+				if !held(*s.state.Connectors[id]) {
+					return errors.New("connectorhost: deferred observation requires a recovery hold")
+				}
+				expected.Activation = mutation.Activation
+			}
+		}
+		if exists && s.state.Connectors[id].Activation != nil && s.state.Connectors[id].Activation.Observation.Phase == "activating" {
+			return errors.New("connectorhost: activating record cannot carry settled inventory")
 		}
 		if exists && !inventoryMutationsEqual(mutation, expected) {
 			return errors.New("connectorhost: pending inventory upsert does not match connector state")
@@ -576,13 +623,12 @@ func (s *Store) PutRemoteTransition(record ConnectorRecord, attempt protocol.Act
 }
 
 func (s *Store) putInventoryConnector(record ConnectorRecord, attempt *protocol.ActiveAttempt) error {
-	if err := validateConnectorRecord(record); err != nil {
-		return err
-	}
+	record = cloneRecord(record)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if current, exists := s.state.Connectors[record.InstallationID]; exists {
 		record.InventoryAcknowledged = current.InventoryAcknowledged
+		record.AcknowledgedRevision = current.AcknowledgedRevision
 		if record.PreviousManifest != nil && current.ActiveDigest == record.PreviousDigest && manifestsEqual(current.Manifest, *record.PreviousManifest) {
 			record.PreviousStorageOrigins = append([]string(nil), current.StorageOrigins...)
 		}
@@ -592,6 +638,12 @@ func (s *Store) putInventoryConnector(record ConnectorRecord, attempt *protocol.
 	}
 	revision, err := nextMutationRevision(s.state.MutationRevision)
 	if err != nil {
+		return err
+	}
+	if record.Activation != nil && record.Activation.Receipt != nil {
+		record.Activation.Receipt.InventoryRevision = revision
+	}
+	if err := validateConnectorRecord(record); err != nil {
 		return err
 	}
 	mutation := inventoryUpsertMutation(record, revision)
@@ -626,12 +678,24 @@ func (s *Store) RemoveConnector(id string) error {
 		return fmt.Errorf("connectorhost: connector %q is not installed", id)
 	}
 	candidate := s.state
+	paths, err := s.removeExecutionEvidence(&candidate, id)
+	if err != nil {
+		return err
+	}
+	if err := archiveActivationReceipt(&candidate, s.state.Connectors[id]); err != nil {
+		return err
+	}
 	candidate.Connectors = cloneConnectors(s.state.Connectors)
 	delete(candidate.Connectors, id)
 	if err := s.saveStateLocked(candidate); err != nil {
 		return err
 	}
 	s.state = candidate
+	for _, path := range paths {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -645,6 +709,13 @@ func (s *Store) RemoveRemoteConnector(id string) error {
 		return fmt.Errorf("connectorhost: connector %q is not installed", id)
 	}
 	candidate := s.state
+	paths, err := s.removeExecutionEvidence(&candidate, id)
+	if err != nil {
+		return err
+	}
+	if err := archiveActivationReceipt(&candidate, s.state.Connectors[id]); err != nil {
+		return err
+	}
 	candidate.Connectors = cloneConnectors(s.state.Connectors)
 	candidate.PendingInventoryMutations = cloneInventoryMutations(s.state.PendingInventoryMutations)
 	delete(candidate.Connectors, id)
@@ -653,6 +724,11 @@ func (s *Store) RemoveRemoteConnector(id string) error {
 		return err
 	}
 	s.state = candidate
+	for _, path := range paths {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -677,6 +753,13 @@ func (s *Store) RemoveLocalConnector(id string) error {
 		return err
 	}
 	candidate := s.state
+	paths, err := s.removeExecutionEvidence(&candidate, id)
+	if err != nil {
+		return err
+	}
+	if err := archiveActivationReceipt(&candidate, s.state.Connectors[id]); err != nil {
+		return err
+	}
 	candidate.MutationRevision = revision
 	candidate.Connectors = cloneConnectors(s.state.Connectors)
 	candidate.PendingInventoryMutations = cloneInventoryMutations(s.state.PendingInventoryMutations)
@@ -686,6 +769,11 @@ func (s *Store) RemoveLocalConnector(id string) error {
 		return err
 	}
 	s.state = candidate
+	for _, path := range paths {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -743,7 +831,17 @@ func (s *Store) AcknowledgeInventoryMutation(request protocol.HostConnectorInven
 		candidate.Connectors = cloneConnectors(s.state.Connectors)
 		acknowledged = cloneRecord(*record)
 		acknowledged.InventoryAcknowledged = true
+		acknowledged.AcknowledgedRevision = request.Revision
 		acknowledged.StorageOrigins = append([]string(nil), response.StorageOrigins...)
+		if acknowledged.ObservationPending {
+			revision, err := nextMutationRevision(candidate.MutationRevision)
+			if err != nil {
+				return ConnectorRecord{}, false, err
+			}
+			acknowledged.ObservationPending, acknowledged.InventoryAcknowledged = false, false
+			candidate.MutationRevision = revision
+			candidate.PendingInventoryMutations[request.InstallationID] = inventoryUpsertMutation(acknowledged, revision)
+		}
 		candidate.Connectors[request.InstallationID] = &acknowledged
 	}
 	if err := s.saveStateLocked(candidate); err != nil {
@@ -762,12 +860,6 @@ func (s *Store) ChildStateDirectory(id string) string {
 }
 
 func (s *Store) saveLocked() error {
-	return s.saveStateLocked(s.state)
-}
-
-func (s *Store) rewriteCurrentState() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return s.saveStateLocked(s.state)
 }
 
@@ -854,6 +946,10 @@ func inventoryMutationsEqual(left, right protocol.HostConnectorInventoryMutation
 func inventoryUpsertMutation(record ConnectorRecord, revision uint64) protocol.HostConnectorInventoryMutationRequest {
 	active := &protocol.ObservedConnectorArtifact{Manifest: record.Manifest, MeasuredDigest: record.ActiveDigest}
 	mutation := protocol.HostConnectorInventoryMutationRequest{InstallationID: record.InstallationID, Revision: revision, Kind: protocol.HostConnectorMutationUpsert, DisplayName: record.DisplayName, Active: active}
+	if record.Activation != nil {
+		observation := record.Activation.Observation
+		mutation.Activation = &observation
+	}
 	if record.PreviousManifest != nil {
 		mutation.Rollback = &protocol.ObservedConnectorArtifact{Manifest: *record.PreviousManifest, MeasuredDigest: record.PreviousDigest}
 	}
@@ -892,6 +988,9 @@ func validateInventoryInstallationID(id string) error {
 }
 
 func validateConnectorRecord(record ConnectorRecord) error {
+	if err := validateActivationRecord(record); err != nil {
+		return err
+	}
 	if err := validateInstallationID(record.InstallationID); err != nil {
 		return err
 	}

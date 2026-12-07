@@ -3,6 +3,7 @@
 package connectorhost
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"syscall"
@@ -46,6 +47,11 @@ func shellCommandStarted(command *exec.Cmd) (func(), error) {
 	return cleanup, nil
 }
 
-func terminateInterruptedShell(int) error { return nil }
+func terminateInterruptedShell(processID int) error {
+	if processID <= 0 {
+		return nil
+	}
+	return errors.Join(ErrProcessCleanupUncertain, errors.New("connectorhost: interrupted shell has no retained Job Object accounting witness; inspect diagnostics and reboot before retrying native effects"))
+}
 
 func terminateShellHelper(command *exec.Cmd) error { return command.Process.Kill() }

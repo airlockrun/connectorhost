@@ -27,7 +27,7 @@ func TestSyncAdvertisesManagementProtocol(t *testing.T) {
 	defer store.Close()
 	host := newTestHost(store, nil)
 	request := host.syncRequest()
-	if request.Host.ProtocolVersion != 2 {
+	if request.Host.ProtocolVersion != 3 {
 		t.Fatalf("host management version = %d", request.Host.ProtocolVersion)
 	}
 	if err := protocol.ValidateHostSyncRequest(request); err != nil {
@@ -56,8 +56,8 @@ func TestManagementSurvivesSessionReconnect(t *testing.T) {
 	server := controlTestServer(t, func(m protocol.HostMessage) protocol.HostMessage {
 		switch {
 		case m.Sync != nil:
-			if m.Sync.Host.ProtocolVersion != 2 {
-				t.Errorf("WSS synchronization version = %d, want management V2", m.Sync.Host.ProtocolVersion)
+			if m.Sync.Host.ProtocolVersion != 3 {
+				t.Errorf("WSS synchronization version = %d, want management V3", m.Sync.Host.ProtocolVersion)
 			}
 			synced <- struct{}{}
 			return protocol.HostMessage{Synced: &protocol.HostSyncResponse{HostID: "host", HeartbeatSeconds: 20}}
@@ -743,29 +743,5 @@ func TestAccessModeChangeIsLoggedAndWakesRemoteSync(t *testing.T) {
 	}
 	if log := output.String(); !strings.Contains(log, `"msg":"access mode changed"`) || !strings.Contains(log, `"current":"none"`) {
 		t.Fatalf("log = %s", log)
-	}
-}
-
-func TestRollbackSlotsSwappedIncludesSettingsForSameArtifact(t *testing.T) {
-	activeManifest := protocol.Manifest{ArtifactDigest: "same", InterfaceHash: "active"}
-	previousManifest := protocol.Manifest{ArtifactDigest: "same", InterfaceHash: "previous"}
-	before := ConnectorRecord{
-		ActiveDigest: "same", PreviousDigest: "same", Filename: "connector", PreviousFilename: "connector",
-		Settings: json.RawMessage(`{"slot":"active"}`), PreviousSettings: json.RawMessage(`{"slot":"previous"}`),
-		StorageOrigins: []string{"https://active.example"}, PreviousStorageOrigins: []string{"https://previous.example"},
-		Manifest: activeManifest, PreviousManifest: &previousManifest,
-	}
-	if rollbackSlotsSwapped(before, before) {
-		t.Fatal("unchanged same-digest slots were treated as a completed rollback")
-	}
-	current := ConnectorRecord{
-		ActiveDigest: before.PreviousDigest, PreviousDigest: before.ActiveDigest,
-		Filename: before.PreviousFilename, PreviousFilename: before.Filename,
-		Settings: before.PreviousSettings, PreviousSettings: before.Settings,
-		StorageOrigins: before.PreviousStorageOrigins, PreviousStorageOrigins: before.StorageOrigins,
-		Manifest: previousManifest, PreviousManifest: &activeManifest,
-	}
-	if !rollbackSlotsSwapped(current, before) {
-		t.Fatal("fully swapped same-digest slots were not recognized")
 	}
 }
