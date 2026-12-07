@@ -1,0 +1,70 @@
+name: Reviewed recovery native validation
+
+on:
+  push:
+    branches: [validation/private-092-native]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: ${{ github.actor != 'megamen32' && github.triggering_actor != 'megamen32' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-15, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: c2ef0a0659cd60fecdd250f5a4348047bc35bc92
+          path: connectorhost
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: airlockrun/agentsdk
+          ref: 47d5aa2abdaf090dc0631672b619eb6d253fffba
+          path: agentsdk
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: connectorhost/go.mod
+          cache: false
+      - name: Record exact source-only graph and native runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          {
+            git -C connectorhost rev-parse HEAD
+            git -C agentsdk rev-parse HEAD
+            go version
+            go env GOOS GOARCH
+            echo 'Source-only workspace; not standalone published-pin acceptance'
+          } | tee evidence/source.txt
+          go work init ./connectorhost ./agentsdk
+          cp go.work evidence/go.work
+      - name: Complete native host and CLI suites
+        shell: bash
+        working-directory: connectorhost
+        run: |
+          set -euo pipefail
+          go test -json -count=1 -timeout=20m ./... | tee ../evidence/native-tests.json
+      - name: Native Windows service lifecycle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: connectorhost
+        env:
+          AIRLOCK_TEST_WINDOWS_SCM: '1'
+        run: |
+          go test -json -count=1 -timeout=5m -run '^TestWindowsSCMServiceLifecycle$' ./cmd/airlock-host | Tee-Object -FilePath ../evidence/windows-scm.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: recovery-native-${{ matrix.runner }}-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
