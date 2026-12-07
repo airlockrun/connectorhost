@@ -102,8 +102,12 @@ func TestFailedCandidateRemainsDurablySelectedAndHeld(t *testing.T) {
 	if err == nil {
 		t.Fatal("unhealthy candidate installed")
 	}
-	if connectors := store.Connectors(); len(connectors) != 1 || !held(connectors[0]) || connectors[0].ActiveDigest != hex.EncodeToString(digest[:]) || connectors[0].Activation.Observation.CandidateProcess != "stopped" {
+	if connectors := store.Connectors(); len(connectors) != 1 || !held(connectors[0]) || connectors[0].ActiveDigest != hex.EncodeToString(digest[:]) || connectors[0].Activation.Observation.CandidateProcess != "stopped" || connectors[0].Activation.Observation.Stage != "readiness" {
 		t.Fatalf("failed candidate not retained with verified cleanup and a recovery hold: %+v", connectors)
+	}
+	statuses, err := host.LocalStatuses("")
+	if err != nil || len(statuses) != 1 || statuses[0].Activation.Stage != "readiness" {
+		t.Fatalf("public readiness failure stage = %+v, %v", statuses, err)
 	}
 }
 

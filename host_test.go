@@ -3,13 +3,19 @@ package connectorhost
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +24,58 @@ import (
 
 	"github.com/airlockrun/agentsdk/connector/protocol"
 )
+
+func TestRemoteInstallInspectionPersistenceFailStops(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("isolated shell filesystem fault injection")
+	}
+	for _, stage := range []string{"intent", "failure"} {
+		t.Run(stage, func(t *testing.T) {
+			store, err := OpenStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			state := filepath.Join(store.Root(), "host.json")
+			body := []byte("#!/bin/sh\nexit 1\n")
+			if stage == "failure" {
+				body = []byte(fmt.Sprintf("#!/bin/sh\nset -e\nmv %q %q\nmkdir %q\nexit 1\n", state, state+".retained", state))
+			} else {
+				if err := os.Rename(state, state+".retained"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(state, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(body) }))
+			defer server.Close()
+			host := newTestHost(store, server.Client())
+			digest := sha256.Sum256(body)
+			manifest := helperManifest()
+			manifest.ArtifactDigest = hex.EncodeToString(digest[:])
+			input := protocol.ConnectorArtifactInput{InstallationID: inventoryID, URL: server.URL, Filename: "candidate.sh", SHA256: manifest.ArtifactDigest, SizeBytes: int64(len(body)), ExpectedManifest: &manifest}
+			if err := host.installRemote(t.Context(), input, false, &protocol.ActiveAttempt{JobID: inventoryID, AttemptToken: otherInventoryID}); !errors.Is(err, ErrActivationPersistence) {
+				t.Fatalf("remote inspection persistence fault = %v", err)
+			}
+			select {
+			case fatal := <-host.outputFailure:
+				if !errors.Is(fatal, ErrActivationPersistence) {
+					t.Fatal(fatal)
+				}
+			default:
+				t.Fatal("remote install did not request daemon fail-stop")
+			}
+			paths, err := filepath.Glob(filepath.Join(store.Root(), "connectors", inventoryID, "staging", ".artifact-*"))
+			if err != nil || len(paths) != 1 {
+				t.Fatalf("persistence uncertainty discarded staging: %v, %v", paths, err)
+			}
+			if len(store.Connectors()) != 0 || len(store.PendingInventoryMutations()) != 0 {
+				t.Fatal("inspection persistence fault fabricated selection or settlement")
+			}
+		})
+	}
+}
 
 func TestSyncAdvertisesManagementProtocol(t *testing.T) {
 	store, err := OpenStore(t.TempDir())

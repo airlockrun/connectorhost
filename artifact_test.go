@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,61 @@ import (
 
 	"github.com/airlockrun/agentsdk/connector/protocol"
 )
+
+func TestStageLocalRetainsActualExecutableAfterGuardDeath(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("real Linux guard-death reproduction")
+	}
+	root := t.TempDir()
+	store, err := OpenStore(filepath.Join(root, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	source := filepath.Join(root, "candidate.sh")
+	body := []byte("#!/bin/sh\nkill -KILL \"$PPID\"\nexit 1\n")
+	if err := os.WriteFile(source, body, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewArtifactInstaller(store, nil).StageLocal(t.Context(), LocalArtifactInput{InstallationID: inventoryID, SourcePath: source})
+	if !errors.Is(err, ErrProcessCleanupUncertain) {
+		t.Fatalf("inspection did not reproduce uncertain guard cleanup: %v", err)
+	}
+	inspection := store.state.Inspections[inventoryID]
+	execution := store.state.Executions[executionKey(inventoryID, "inspection")]
+	assertRetained := func() {
+		t.Helper()
+		actual, err := os.ReadFile(execution.Executable)
+		if err != nil || string(actual) != string(body) {
+			t.Fatalf("actual inspected executable lost: %q, %v", actual, err)
+		}
+		if got := store.state.Inspections[inventoryID]; got != inspection || got.OperationID == "" || got.Error == "" {
+			t.Fatalf("exact failed inspection intent changed: %+v", got)
+		}
+		if got := store.state.Executions[executionKey(inventoryID, "inspection")]; got.ID != execution.ID || !got.Armed {
+			t.Fatalf("exact execution identity lost: %+v", got)
+		}
+	}
+	assertRetained()
+	host := newTestHost(store, nil)
+	host.cleanupStagingFailure(inventoryID, ConnectorRecord{}, false)
+	host.CleanupStaging()
+	assertRetained()
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenStore(filepath.Join(root, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	host = newTestHost(store, nil)
+	host.CleanupStaging()
+	assertRetained()
+	if _, err := host.InstallLocal(t.Context(), LocalArtifactInput{InstallationID: inventoryID, SourcePath: source}, false); !errors.Is(err, ErrProcessCleanupUncertain) {
+		t.Fatalf("retry bypassed uncertain inspection hold: %v", err)
+	}
+	assertRetained()
+}
 
 func TestRemoteArtifactRejectsInvalidStorageOriginsBeforeDownload(t *testing.T) {
 	tests := []struct {

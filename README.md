@@ -102,8 +102,8 @@ mean running or ready; external effects are not rolled back.
 Inspect `connector status ID --json`, repair the environment, then deliberately
 invoke `connector start ID --sha256 EXPECTED` to retry the selected bytes with
 their persisted settings, or install a repaired build. Start requires the running
-daemon and the host's recorded cleanup policy. Intentional best-effort recovery
-accepts possible surviving detached descendants. Daemon/service restart does not
+daemon and verified process-tree cleanup. A cleanup attempt alone never authorizes
+replacement or evidence deletion. Daemon/service restart does not
 clear a hold.
 Explicit rollback selects the retained previous slot through the same activation
 state machine; failure holds rather than restarting its source. Retained V1 bytes
@@ -111,7 +111,7 @@ cannot execute under the V2 host.
 
 A failed manifest inspection can retain staged bytes and bounded digest/error
 evidence without an installed manifest. Explicit `connector remove ID` releases
-that known inspection evidence only after the recorded cleanup policy permits it.
+that known inspection evidence only after verified cleanup or a kernel reboot.
 Automatic staging cleanup preserves bytes while inspection termination is uncertain.
 
 Linux native execution requires procfs. With usable pidfd/subreaper support, a same-binary
@@ -121,13 +121,10 @@ delegation, extra service or new privilege is required. A missing witness or los
 guard remains uncertain; an empty supervisor map or numeric PID is not cleanup
 proof. Schema-4 migration checkpoints uncontained installations against the current
 kernel boot and holds them until a subsequent host reboot and explicit recovery.
-Darwin and Linux without pidfd support use explicitly labelled best-effort
-process-group cleanup. The direct child remains unreaped until signalling finishes
-to prevent PID/group reuse from redirecting the signal. Detached descendants may
-survive: a cleanup attempt is not a verified stopped witness. Only intentional
-recovery accepts an exact best-effort cleanup receipt; automatic replacement stays
-blocked without verified cleanup. Missing/foreign receipts remain uncertain.
-Darwin cross-builds do not establish native runtime verification.
+Native execution is blocked on Darwin and on Linux without verified pidfd/subreaper
+containment. Retained best-effort records remain readable but cannot authorize
+replacement or evidence deletion before a kernel reboot. Missing/foreign receipts
+remain uncertain. Darwin cross-builds do not establish native runtime verification.
 
 With Job Objects available, the Windows guard starts connector and manifest processes suspended, assigns them
 to a kill-on-close Job Object, and resumes the sole primary thread only after the
@@ -137,9 +134,8 @@ Job Object assignment and suspended-thread resumption can only be exercised by
 tests running on native Windows; builds without a native Windows test run retain
 that runtime-verification limitation.
 
-When Job Object creation is unavailable, the Windows best-effort fallback kills
-only the pinned direct process handle. Descendants may survive; intentional
-recovery accepts that reported uncertainty without claiming verified termination.
+When Job Object creation is unavailable, native execution is blocked. A pinned
+direct process handle alone does not establish descendant termination.
 
 The artifact input has no server signature field. Size and SHA-256 are the
 mandatory verification boundary until the control-plane contract supplies a

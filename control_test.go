@@ -11,8 +11,82 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
+
+func TestLocalInstallInspectionPersistenceFailStops(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("isolated shell filesystem fault injection")
+	}
+	for _, test := range []struct{ stage, id string }{
+		{"intent", inventoryID}, {"failure", inventoryID},
+		{"intent", ""}, {"failure", ""},
+	} {
+		t.Run(test.stage+"/"+test.id, func(t *testing.T) {
+			stage := test.stage
+			root := t.TempDir()
+			store, err := OpenStore(filepath.Join(root, "state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			host := newTestHost(store, nil)
+			server, err := NewLocalControlServer(host, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- server.Serve(ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			}()
+			client, err := NewLocalControlClient(store.Root())
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := filepath.Join(store.Root(), "host.json")
+			block := fmt.Sprintf("mv %q %q\nmkdir %q\n", state, state+".retained", state)
+			source := filepath.Join(root, "candidate.sh")
+			body := "#!/bin/sh\nexit 1\n"
+			if stage == "failure" {
+				body = "#!/bin/sh\nset -e\n" + block + "exit 1\n"
+			} else {
+				if err := os.Rename(state, state+".retained"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(state, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(source, []byte(body), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.Install(t.Context(), LocalInstallRequest{InstallationID: test.id, SourcePath: source})
+			if err == nil || !strings.Contains(err.Error(), ErrActivationPersistence.Error()) {
+				t.Fatalf("authenticated explicit-ID persistence fault = %v", err)
+			}
+			select {
+			case fatal := <-host.outputFailure:
+				if !errors.Is(fatal, ErrActivationPersistence) {
+					t.Fatal(fatal)
+				}
+			default:
+				t.Fatal("explicit-ID install did not request daemon fail-stop")
+			}
+			if len(store.Connectors()) != 0 {
+				t.Fatal("inspection persistence failure fabricated an installation")
+			}
+			if stage == "failure" && len(store.state.Inspections) != 1 {
+				t.Fatal("inspection failure lost its durable intent")
+			}
+		})
+	}
+}
 
 func TestLocalControlAuthenticatesAndCleansMatchingDescriptor(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "instance")

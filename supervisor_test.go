@@ -8,12 +8,103 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/airlockrun/agentsdk/connector/protocol"
 	"github.com/google/uuid"
 )
+
+type failedActivationInput struct{}
+
+func (failedActivationInput) Write([]byte) (int, error) {
+	return 0, errors.New("injected stop write failure")
+}
+func (failedActivationInput) Close() error { return nil }
+
+func TestSupervisorActivationPersistsActualFailureStage(t *testing.T) {
+	for _, stage := range []string{"stopping", "launching", "readiness", "cleanup"} {
+		t.Run(stage, func(t *testing.T) {
+			store, err := OpenStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			record := stageSupervisorTestConnector(t, store, inventoryID, json.RawMessage(`{}`))
+			supervisor := NewSupervisor(store, nil)
+			defer supervisor.Close(context.Background())
+			t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
+			if stage == "stopping" || stage == "cleanup" {
+				child := &childProcess{input: failedActivationInput{}, encoder: protocol.NewChildEncoder(failedActivationInput{}), processDone: make(chan error), outputDone: make(chan struct{}), active: map[string]protocol.JobRequest{"attempt": {JobID: uuid.NewString(), AttemptToken: uuid.NewString()}}}
+				var stopped sync.Once
+				child.terminate = func() error {
+					stopped.Do(func() { close(child.processDone); close(child.outputDone) })
+					if stage == "cleanup" {
+						return ErrProcessCleanupUncertain
+					}
+					return nil
+				}
+				supervisor.children[inventoryID] = child
+			}
+			if stage == "launching" {
+				if err := os.WriteFile(filepath.Join(store.Root(), "logs"), []byte("block log directory"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if stage == "readiness" {
+				t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_READINESS", "fail")
+			}
+			record = store.newActivation(record, "install", &protocol.ActiveAttempt{JobID: uuid.NewString(), AttemptToken: uuid.NewString()})
+			if err := supervisor.Activate(t.Context(), record); err == nil {
+				t.Fatal("injected activation fault succeeded")
+			}
+			saved, _ := store.Connector(inventoryID)
+			if !held(saved) || saved.Activation.Observation.Stage != stage || saved.Activation.Receipt == nil || saved.Activation.Receipt.Status != "error" {
+				t.Fatalf("incorrect persisted failure stage/receipt: %+v", saved.Activation)
+			}
+			mutations := store.PendingInventoryMutations()
+			if len(mutations) != 1 || mutations[0].Activation == nil || mutations[0].Activation.Stage != stage {
+				t.Fatalf("incorrect public stage: %+v", mutations)
+			}
+		})
+	}
+}
+
+func TestActivationCommitPersistenceFaultFailStopsWithoutTerminalReceipt(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	record := stageSupervisorTestConnector(t, store, inventoryID, json.RawMessage(`{}`))
+	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_CHILD", "1")
+	t.Setenv("AIRLOCK_CONNECTOR_HOST_TEST_BLOCK_COMMIT_STATE", filepath.Join(store.Root(), "host.json"))
+	host := newTestHost(store, nil)
+	defer host.Close(context.Background())
+	if err := host.activate(t.Context(), record, "install", nil); !errors.Is(err, ErrActivationPersistence) {
+		t.Fatalf("commit persistence fault = %v", err)
+	}
+	select {
+	case err := <-host.outputFailure:
+		if !errors.Is(err, ErrActivationPersistence) {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("commit persistence fault did not request daemon fail-stop")
+	}
+	saved, _ := store.Connector(inventoryID)
+	if !held(saved) || saved.Activation.Observation.Stage != "readiness" || saved.Activation.Observation.Phase != "activating" || saved.Activation.Receipt != nil || len(store.PendingInventoryMutations()) != 0 {
+		t.Fatalf("persistence fault overwrote the last durable intent: %+v", saved.Activation)
+	}
+	if err := store.verifyInspectionCleanup(inventoryID); err != nil {
+		t.Fatal(err)
+	}
+	execution := store.state.Executions[executionKey(inventoryID, "runtime")]
+	if err := store.verifyExecutionStopped(execution); err != nil {
+		t.Fatalf("uncommitted child not stopped: %v", err)
+	}
+}
 
 func TestSupervisorChildProtocolIsIndependentOfManagement(t *testing.T) {
 	for _, test := range []struct {

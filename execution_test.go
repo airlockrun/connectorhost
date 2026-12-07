@@ -63,7 +63,7 @@ func runExecutionTestHelper(arguments []string) (bool, int) {
 		defer store.Close()
 		command := exec.Command(os.Args[0], "__guard_tree", arguments[2])
 		command.Stdout, command.Stderr = io.Discard, os.Stderr
-		execution, err := store.prepareExecution(command, inventoryID, "runtime", true)
+		execution, err := store.prepareExecution(command, inventoryID, "runtime")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return true, 1

@@ -229,6 +229,14 @@ func runHelperChild() {
 		return
 	}
 	writeTestOrigins(os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_INITIALIZE_PATH"), envelope.Initialize.StorageOrigins)
+	if path := os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_BLOCK_COMMIT_STATE"); path != "" {
+		if err := os.Rename(path, path+".retained"); err != nil {
+			panic(err)
+		}
+		if err := os.Mkdir(path, 0o700); err != nil {
+			panic(err)
+		}
+	}
 	if path := os.Getenv("AIRLOCK_CONNECTOR_HOST_TEST_INITIALIZE_PID_PATH"); path != "" {
 		_ = os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0o600)
 	}

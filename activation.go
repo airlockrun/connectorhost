@@ -179,11 +179,12 @@ func (s *Store) beginActivation(record ConnectorRecord) error {
 
 func (s *Store) settleActivation(record ConnectorRecord, cause error) error {
 	activation := record.Activation
-	activation.Observation.Phase, activation.Observation.Stage = "succeeded", "commit"
+	activation.Observation.Phase = "succeeded"
 	activation.Observation.SettledAt = time.Now().UTC()
 	activation.Observation.RecoveryRequired = cause != nil
 	status := "success"
 	if cause == nil {
+		activation.Observation.Stage = "commit"
 		activation.Observation.LastReadyDigest = record.ActiveDigest
 		activation.Observation.CandidateProcess = "running"
 	} else {

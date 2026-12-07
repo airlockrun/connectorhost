@@ -20,7 +20,7 @@ func TestWindowsExecutionGuardWitnessRequiresEmptyJob(t *testing.T) {
 	markers := filepath.Join(t.TempDir(), "job-tree")
 	command := exec.Command(os.Args[0], "__guard_tree", markers)
 	command.Stdout, command.Stderr = os.Stdout, os.Stderr
-	execution, err := store.prepareExecution(command, inventoryID, "runtime", true)
+	execution, err := store.prepareExecution(command, inventoryID, "runtime")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -31,9 +31,6 @@ func guardSupported() error {
 	if err == nil {
 		return windows.CloseHandle(job)
 	}
-	if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_NOT_SUPPORTED) {
-		return nil
-	}
 	return fmt.Errorf("connectorhost: inspect Job Object cleanup capability: %w", err)
 }
 func guardCleanupMethod() string {
@@ -52,10 +49,6 @@ func configureGuardCommand(command *exec.Cmd) {
 	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP}
 }
 func configureGuardChild(command *exec.Cmd) {
-	if guardCleanupMethod() == "best-effort" {
-		command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP}
-		return
-	}
 	configureContainedCommand(command)
 }
 
@@ -85,24 +78,6 @@ func guardIdentity(pid int) (string, error) {
 }
 
 func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}) (int, error) {
-	if guardCleanupMethod() == "best-effort" {
-		waited := make(chan error, 1)
-		go func() { waited <- command.Wait() }()
-		select {
-		case <-parentGone:
-			// os.Process owns the original Windows process handle, not a
-			// numeric PID lookup. Descendant termination is not verified.
-			if err := command.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-				return 1, err
-			}
-			<-waited
-		case <-waited:
-		}
-		if command.ProcessState == nil {
-			return 1, errors.New("connectorhost: best-effort root wait has no process state")
-		}
-		return command.ProcessState.ExitCode(), nil
-	}
 	job, err := startWindowsContainedCommand(command)
 	if err != nil {
 		_ = command.Wait()

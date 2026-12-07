@@ -26,9 +26,6 @@ func guardSupported() error {
 	if err == nil {
 		return unix.Close(fd)
 	}
-	if unavailableCleanupFacility(err) {
-		return nil
-	}
 	return fmt.Errorf("connectorhost: inspect cleanup capability: %w", err)
 }
 
@@ -84,9 +81,6 @@ func guardIdentity(pid int) (string, error) {
 	return fields[19], nil
 }
 func initializeGuard() error {
-	if guardCleanupMethod() == "best-effort" {
-		return nil
-	}
 	return unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
 }
 
@@ -160,9 +154,6 @@ func guardChildren() ([]int, error) {
 }
 
 func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}) (int, error) {
-	if guardCleanupMethod() == "best-effort" {
-		return superviseBestEffortGroup(command, parentGone)
-	}
 	root := command.Process.Pid
 	exitCode := 1
 	stopping := false
@@ -215,37 +206,4 @@ func superviseGuardTree(command *exec.Cmd, parentGone <-chan struct{}) (int, err
 		// kernel ECHILD, after root reaping, authorizes a durable stopped witness.
 		time.Sleep(10 * time.Millisecond)
 	}
-}
-
-func superviseBestEffortGroup(command *exec.Cmd, parentGone <-chan struct{}) (int, error) {
-	for {
-		var info unix.Siginfo
-		err := unix.Waitid(unix.P_PID, command.Process.Pid, &info, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil)
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
-		if err != nil {
-			return 1, err
-		}
-		stopping := info.Signo != 0
-		select {
-		case <-parentGone:
-			stopping = true
-		default:
-		}
-		if stopping {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	// WNOWAIT leaves the direct child unreaped, preventing process-group ID
-	// reuse until this signal. Detached descendants remain unverified.
-	if err := unix.Kill(-command.Process.Pid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
-		return 1, err
-	}
-	err := command.Wait()
-	if command.ProcessState == nil {
-		return 1, err
-	}
-	return command.ProcessState.ExitCode(), nil
 }

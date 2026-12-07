@@ -1,6 +1,7 @@
 package connectorhost
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -13,6 +14,84 @@ import (
 	"github.com/airlockrun/agentsdk/connector/protocol"
 	"github.com/google/uuid"
 )
+
+func TestActivationSettlementPreservesFailureStageAndReceipt(t *testing.T) {
+	for _, test := range []struct {
+		stage string
+		cause error
+		want  string
+	}{
+		{"stopping", errors.New("stop failed"), "stopping"},
+		{"launching", errors.New("launch failed"), "launching"},
+		{"readiness", errors.New("readiness failed"), "readiness"},
+		{"commit", errors.New("commit failed"), "commit"},
+		{"readiness", ErrProcessCleanupUncertain, "cleanup"},
+	} {
+		t.Run(test.stage+"/"+test.want, func(t *testing.T) {
+			root := t.TempDir()
+			store, err := OpenStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = store.Close() }()
+			attempt := &protocol.ActiveAttempt{JobID: uuid.NewString(), AttemptToken: uuid.NewString()}
+			record := store.newActivation(inventoryTestRecord(inventoryID), "install", attempt)
+			record.Activation.Observation.Stage = test.stage
+			if err := store.beginActivation(record); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.settleActivation(record, test.cause); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			store, err = OpenStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			persisted, _ := store.Connector(inventoryID)
+			activation := persisted.Activation
+			if !held(persisted) || activation.Observation.Stage != test.want || activation.Observation.Phase != "failed" || activation.Observation.OperationID != record.Activation.Observation.OperationID {
+				t.Fatalf("incorrect durable failed observation: %+v", activation)
+			}
+			if activation.Receipt == nil || activation.Receipt.Status != "error" || activation.Receipt.JobID != attempt.JobID || activation.Receipt.AttemptToken != attempt.AttemptToken || activation.Receipt.InventoryRevision == 0 {
+				t.Fatalf("exact failed receipt lost: %+v", activation.Receipt)
+			}
+			mutations := store.PendingInventoryMutations()
+			if len(mutations) != 1 || mutations[0].Activation == nil || mutations[0].Activation.Stage != test.want {
+				t.Fatalf("incorrect public failure stage: %+v", mutations)
+			}
+		})
+	}
+}
+
+func TestActivationSettlementPersistenceFailureRetainsDurableIntent(t *testing.T) {
+	store, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	record := store.newActivation(inventoryTestRecord(inventoryID), "install", nil)
+	record.Activation.Observation.Stage = "commit"
+	if err := store.beginActivation(record); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(store.Root(), "host.json")
+	if err := os.Rename(state, state+".retained"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.settleActivation(record, nil); !errors.Is(err, ErrActivationPersistence) {
+		t.Fatalf("settlement write fault = %v", err)
+	}
+	durable, _ := store.Connector(inventoryID)
+	if !held(durable) || durable.Activation.Observation.Phase != "activating" || durable.Activation.Observation.Stage != "commit" || durable.Activation.Receipt != nil || len(store.PendingInventoryMutations()) != 0 {
+		t.Fatalf("persistence fault fabricated a terminal result: %+v", durable.Activation)
+	}
+}
 
 func TestBoundedActivationErrorPreservesUTF8AndProtocolLimit(t *testing.T) {
 	for _, text := range []string{"short", strings.Repeat("ж", 100), strings.Repeat("a", 127) + "\xff"} {
@@ -55,7 +134,7 @@ func TestMigrationCheckpointsUnattributedInterruptedNativeExecution(t *testing.T
 			t.Fatal("migration lost unknown execution or fabricated an installed manifest")
 		}
 		command := exec.Command(os.Args[0])
-		if _, err := store.prepareExecution(command, otherInventoryID, "inspection", true); !errors.Is(err, ErrProcessCleanupUncertain) {
+		if _, err := store.prepareExecution(command, otherInventoryID, "inspection"); !errors.Is(err, ErrProcessCleanupUncertain) {
 			t.Fatalf("unattributed upgrade execution authorized native code: %v", err)
 		}
 		if len(store.state.Executions) != 0 {
@@ -161,6 +240,26 @@ func TestStagingCleanupRetainsBytesUntilExactInspectionCleanup(t *testing.T) {
 	host.CleanupStaging()
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatal("automatic staging cleanup accepted best-effort uncertainty", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := host.Remove(ctx, inventoryID); !errors.Is(err, ErrProcessCleanupUncertain) {
+		t.Fatalf("explicit removal accepted uncertain cleanup: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("explicit removal discarded uncertain evidence: %v", err)
+	}
+	witness.CleanupMethod, witness.Stopped = "verified", true
+	execution.CleanupMethod = "verified"
+	store.mu.Lock()
+	store.state.Executions[executionKey(inventoryID, "inspection")] = execution
+	err = store.saveLocked()
+	store.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeExecutionRecord(store.executionPath(execution.ID), witness); err != nil {
+		t.Fatal(err)
 	}
 	if err := host.Remove(t.Context(), inventoryID); err != nil {
 		t.Fatal(err)

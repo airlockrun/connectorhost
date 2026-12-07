@@ -55,9 +55,12 @@ func (s *Store) executionPath(id string) string {
 	return filepath.Join(s.root, "management", "executions", id+".json")
 }
 
-func (s *Store) prepareExecution(command *exec.Cmd, id, purpose string, intentional bool) (*ownedExecution, error) {
+func (s *Store) prepareExecution(command *exec.Cmd, id, purpose string) (*ownedExecution, error) {
 	if err := guardSupported(); err != nil {
 		return nil, err
+	}
+	if guardCleanupMethod() != "verified" {
+		return nil, errors.New("connectorhost: verified process-tree cleanup is unavailable; native execution is blocked")
 	}
 	if err := validateInstallationID(id); err != nil {
 		return nil, err
@@ -87,7 +90,7 @@ func (s *Store) prepareExecution(command *exec.Cmd, id, purpose string, intentio
 	}
 	previous, exists := s.state.Executions[key]
 	if exists {
-		if err := s.verifyExecutionCleanup(previous, intentional); err != nil {
+		if err := s.verifyExecutionStopped(previous); err != nil {
 			return nil, err
 		}
 	}
@@ -223,10 +226,6 @@ func (execution *ownedExecution) arm(command *exec.Cmd) error {
 }
 
 func (s *Store) verifyExecutionStopped(expected ExecutionRecord) error {
-	return s.verifyExecutionCleanup(expected, false)
-}
-
-func (s *Store) verifyExecutionCleanup(expected ExecutionRecord, intentional bool) error {
 	boot, err := guardBootID()
 	if err != nil {
 		return err
@@ -244,20 +243,17 @@ func (s *Store) verifyExecutionCleanup(expected ExecutionRecord, intentional boo
 	if actual.ID != expected.ID || actual.InstallationID != expected.InstallationID || actual.Purpose != expected.Purpose || actual.BootID != expected.BootID || actual.GuardPID != expected.GuardPID || actual.GuardIdentity != expected.GuardIdentity || actual.Executable != expected.Executable || actual.Directory != expected.Directory || actual.CleanupMethod != expected.CleanupMethod || !slices.Equal(actual.Arguments, expected.Arguments) || !actual.Armed {
 		return fmt.Errorf("%w: execution %s lacks an exact host cleanup witness; wait for its guard or reboot this host; never signal an unverified PID", ErrProcessCleanupUncertain, expected.ID)
 	}
-	if actual.Stopped {
+	if actual.Stopped && actual.CleanupMethod == "verified" {
 		return nil
 	}
-	if intentional && actual.CleanupMethod == "best-effort" && actual.CleanupAttempted {
-		return nil
-	}
-	return fmt.Errorf("%w: execution %s has only best-effort or unfinished cleanup; inspect before intentional recovery", ErrProcessCleanupUncertain, expected.ID)
+	return fmt.Errorf("%w: execution %s lacks verified process-tree cleanup; retain evidence and wait for verified cleanup or a kernel reboot", ErrProcessCleanupUncertain, expected.ID)
 }
 
-func (execution *ownedExecution) waitCleanup(ctx context.Context, intentional bool) error {
+func (execution *ownedExecution) waitCleanup(ctx context.Context) error {
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		if err := execution.store.verifyExecutionCleanup(execution.record, intentional); err == nil {
+		if err := execution.store.verifyExecutionStopped(execution.record); err == nil {
 			return nil
 		}
 		select {
@@ -268,7 +264,7 @@ func (execution *ownedExecution) waitCleanup(ctx context.Context, intentional bo
 	}
 }
 
-func (s *Store) verifyInstallationCleanupPolicy(ctx context.Context, id string, intentional bool) error {
+func (s *Store) verifyInstallationCleanup(ctx context.Context, id string) error {
 	boot, err := guardBootID()
 	if err != nil {
 		return err
@@ -293,7 +289,7 @@ func (s *Store) verifyInstallationCleanupPolicy(ctx context.Context, id string, 
 	s.mu.RUnlock()
 	for _, record := range records {
 		execution := ownedExecution{store: s, record: record, path: s.executionPath(record.ID)}
-		if err := execution.waitCleanup(ctx, intentional); err != nil {
+		if err := execution.waitCleanup(ctx); err != nil {
 			return err
 		}
 	}
@@ -326,7 +322,7 @@ func (s *Store) removeNativeEvidence(state *persistedState, id string) ([]string
 		if record.InstallationID != id {
 			continue
 		}
-		if err := s.verifyExecutionCleanup(record, true); err != nil {
+		if err := s.verifyExecutionStopped(record); err != nil {
 			return nil, err
 		}
 		paths = append(paths, s.executionPath(record.ID))
@@ -425,6 +421,10 @@ func RunExecutionGuard(path string, input io.Reader, output, errorOutput *os.Fil
 	}
 	if record.CleanupMethod != guardCleanupMethod() {
 		fmt.Fprintln(errorOutput, "connectorhost: cleanup capability changed before native execution")
+		return 1
+	}
+	if record.CleanupMethod != "verified" {
+		fmt.Fprintln(errorOutput, "connectorhost: verified cleanup is required before native execution")
 		return 1
 	}
 	if err := initializeGuard(); err != nil {

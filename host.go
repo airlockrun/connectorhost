@@ -811,7 +811,12 @@ func manifestsEqual(left, right protocol.Manifest) bool {
 	return protocol.EquivalentManifests(left, right)
 }
 
-func (h *Host) installRemote(ctx context.Context, input protocol.ConnectorArtifactInput, update bool, attempt *protocol.ActiveAttempt) error {
+func (h *Host) installRemote(ctx context.Context, input protocol.ConnectorArtifactInput, update bool, attempt *protocol.ActiveAttempt) (failure error) {
+	defer func() {
+		if errors.Is(failure, ErrActivationPersistence) {
+			h.failActivationPersistence(failure)
+		}
+	}()
 	if err := validateHostStorageOrigins(input.StorageOrigins); err != nil {
 		return fmt.Errorf("connectorhost: artifact storage origins: %w", err)
 	}
@@ -845,7 +850,9 @@ func (h *Host) installRemote(ctx context.Context, input protocol.ConnectorArtifa
 	}
 	record, err := h.installer.Stage(ctx, input, settings)
 	if err != nil {
-		h.cleanupStagingFailure(input.InstallationID, old, exists)
+		if !errors.Is(err, ErrActivationPersistence) {
+			h.cleanupStagingFailure(input.InstallationID, old, exists)
+		}
 		return err
 	}
 	if !manifestsEqual(record.Manifest, *input.ExpectedManifest) {
@@ -955,14 +962,15 @@ func (h *Host) rollback(ctx context.Context, id string, attempt *protocol.Active
 func (h *Host) InstallLocal(ctx context.Context, input LocalArtifactInput, update bool) (ConnectorRecord, error) {
 	h.managementMu.Lock()
 	defer h.managementMu.Unlock()
-	record, err := h.installLocal(ctx, input, update)
-	if errors.Is(err, ErrActivationPersistence) {
-		h.failActivationPersistence(err)
-	}
-	return record, err
+	return h.installLocal(ctx, input, update)
 }
 
-func (h *Host) installLocal(ctx context.Context, input LocalArtifactInput, update bool) (ConnectorRecord, error) {
+func (h *Host) installLocal(ctx context.Context, input LocalArtifactInput, update bool) (record ConnectorRecord, failure error) {
+	defer func() {
+		if errors.Is(failure, ErrActivationPersistence) {
+			h.failActivationPersistence(failure)
+		}
+	}()
 	if err := validateInventoryInstallationID(input.InstallationID); err != nil {
 		return ConnectorRecord{}, err
 	}
@@ -981,7 +989,9 @@ func (h *Host) installLocal(ctx context.Context, input LocalArtifactInput, updat
 	}
 	record, err := h.installer.StageLocal(ctx, input)
 	if err != nil {
-		h.cleanupStagingFailure(input.InstallationID, old, exists)
+		if !errors.Is(err, ErrActivationPersistence) {
+			h.cleanupStagingFailure(input.InstallationID, old, exists)
+		}
 		return ConnectorRecord{}, err
 	}
 	if exists {

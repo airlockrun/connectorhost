@@ -126,6 +126,9 @@ func (i *ArtifactInstaller) stage(ctx context.Context, installationID, filename,
 	if len(settings) > protocol.MaxJobPayloadBytes || !json.Valid(settings) {
 		return ConnectorRecord{}, errors.New("connectorhost: settings must be bounded valid JSON")
 	}
+	if err := i.store.verifyInspectionCleanup(installationID); err != nil {
+		return ConnectorRecord{}, err
+	}
 	root := filepath.Join(i.store.root, "connectors", installationID)
 	stagingDirectory := filepath.Join(root, "staging")
 	if err := os.MkdirAll(stagingDirectory, 0o700); err != nil {
@@ -140,7 +143,14 @@ func (i *ArtifactInstaller) stage(ctx context.Context, installationID, filename,
 		return ConnectorRecord{}, err
 	}
 	temporaryName := temporary.Name()
-	defer os.Remove(temporaryName)
+	defer func() {
+		// The actual inspected executable is evidence until cleanup is proven.
+		// Persistence uncertainty also retains bytes for state reconciliation.
+		if errors.Is(failure, ErrActivationPersistence) || i.store.verifyInspectionCleanup(installationID) != nil {
+			return
+		}
+		_ = os.Remove(temporaryName)
+	}()
 	hasher := sha256.New()
 	written, copyErr := io.Copy(io.MultiWriter(temporary, hasher), io.LimitReader(source, size+1))
 	syncErr, closeErr := temporary.Sync(), temporary.Close()
@@ -155,6 +165,9 @@ func (i *ArtifactInstaller) stage(ctx context.Context, installationID, filename,
 		return ConnectorRecord{}, errors.New("connectorhost: artifact SHA-256 mismatch")
 	}
 	if err := os.Chmod(temporaryName, 0o700); err != nil {
+		return ConnectorRecord{}, err
+	}
+	if err := syncDirectory(stagingDirectory); err != nil {
 		return ConnectorRecord{}, err
 	}
 	if err := i.store.recordInspection(installationID, actualDigest); err != nil {
@@ -308,7 +321,7 @@ func inspectManifest(parent context.Context, executable string, store *Store, in
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	command := exec.Command(executable, "manifest")
-	execution, err := store.prepareExecution(command, installationID, "inspection", true)
+	execution, err := store.prepareExecution(command, installationID, "inspection")
 	if err != nil {
 		return protocol.Manifest{}, err
 	}
@@ -372,7 +385,7 @@ func inspectManifest(parent context.Context, executable string, store *Store, in
 		cleanupErr := store.verifyExecutionStopped(execution.record)
 		return protocol.Manifest{}, errors.Join(ctx.Err(), cleanupErr)
 	}
-	if err := store.verifyExecutionCleanup(execution.record, true); err != nil {
+	if err := store.verifyExecutionStopped(execution.record); err != nil {
 		return protocol.Manifest{}, err
 	}
 	if waitErr != nil {
