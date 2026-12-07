@@ -916,7 +916,7 @@ func validateConnectorRecord(record ConnectorRecord) error {
 	if err := validateHostStorageOrigins(record.PreviousStorageOrigins); err != nil {
 		return err
 	}
-	if err := protocol.ValidateManifest(record.Manifest); err != nil {
+	if err := protocol.ValidateStoredManifest(record.Manifest); err != nil {
 		return err
 	}
 	if record.Manifest.ArtifactDigest != record.ActiveDigest {
@@ -934,7 +934,7 @@ func validateConnectorRecord(record ConnectorRecord) error {
 	if validateArtifactFilename(record.PreviousFilename) != nil || record.PreviousManifest == nil || len(record.PreviousSettings) == 0 || len(record.PreviousSettings) > protocol.MaxJobPayloadBytes || !json.Valid(record.PreviousSettings) {
 		return errors.New("connectorhost: incomplete connector rollback slot")
 	}
-	if err := protocol.ValidateManifest(*record.PreviousManifest); err != nil {
+	if err := protocol.ValidateStoredManifest(*record.PreviousManifest); err != nil {
 		return err
 	}
 	if record.PreviousManifest.ArtifactDigest != record.PreviousDigest {

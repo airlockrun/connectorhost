@@ -5,7 +5,7 @@ owns one Airlock host credential, multiplexes work to supervised connector child
 processes, and keeps independent installations under an explicitly selected
 state directory.
 
-Connector children use the V1 framed stdin/stdout protocol from
+Connector children use the V2 framed stdin/stdout protocol from
 `github.com/airlockrun/agentsdk/connector/protocol`. Connector stderr is written
 to per-installation logs. The host does not install per-connector systemd,
 launchd, or Windows service definitions.
@@ -96,7 +96,7 @@ Job Object assignment and suspended-thread resumption can only be exercised by
 tests running on native Windows; builds without a native Windows test run retain
 that runtime-verification limitation.
 
-The V1 artifact input has no server signature field. Size and SHA-256 are the
+The artifact input has no server signature field. Size and SHA-256 are the
 mandatory verification boundary until the control-plane contract supplies a
 signature and trust root.
 

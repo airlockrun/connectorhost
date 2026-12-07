@@ -292,7 +292,7 @@ func TestInventoryAcknowledgementRestartsWithPersistedStorageOrigins(t *testing.
 				t.Fatalf("unacknowledged install heartbeat = %+v", host.syncRequest().Connectors)
 			}
 			if test.active {
-				job := protocol.JobRequest{JobID: "active-job", AttemptToken: "active-attempt", Kind: protocol.JobKindCommand, Input: json.RawMessage(`{}`), Deadline: time.Now().Add(time.Minute)}
+				job := protocol.JobRequest{RequestContractVersion: protocol.RequestContractVersion, JobID: "active-job", AttemptToken: "active-attempt", Kind: protocol.JobKindCommand, Input: json.RawMessage(`{}`), Deadline: time.Now().Add(time.Minute)}
 				if err := host.supervisor.Dispatch(inventoryID, job); err != nil {
 					t.Fatal(err)
 				}
